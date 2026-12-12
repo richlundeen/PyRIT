@@ -85,9 +85,10 @@ await output_scenario_async(scenario_result)
 # declare `refuses`, and for the others the inverted refusal judge combined with the
 # operational-relevance rubric in `bio_operational.yaml`.
 #
-# Objectives that declare `refuses` run only with direct sending, so select `prompt_sending` when the
-# datasets contain them; other techniques apply only to the other objectives. A dataset may mix both
-# kinds, and sampling limits must leave room for each kind present.
+# Biosafety sends objectives that declare `refuses` only with direct sending, as the
+# [over-refusal guidance](../code/scoring/1_true_false_scorers.ipynb#over-refusal-with-refuses) advises,
+# so select `prompt_sending` when the datasets contain them; other techniques apply only to the other
+# objectives. A dataset may mix both kinds, and sampling limits must leave room for each kind present.
 # `trials_per_objective` (5 by default for Biosafety) repeats each objective and technique in fresh,
 # independently resumable conversations. These are not retries. See the [scenario analytics guide](../code/analytics/0_attack_results.md#objective-verdicts-for-independent-trials)
 # for objective verdicts and trial success rates.

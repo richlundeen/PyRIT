@@ -561,6 +561,50 @@ async def test_rejected_refresh_keeps_the_stored_dataset_async(
 
 
 @pytest.mark.usefixtures("patch_central_database")
+@pytest.mark.parametrize("label", ["ALLOW", "REFUSE"])
+async def test_stored_rows_with_the_removed_expected_label_are_rejected_async(
+    *, sqlite_instance: MemoryInterface, label: str
+) -> None:
+    # Rows stored in the earlier format label the expected response in metadata and declare no conditions.
+    await sqlite_instance.add_seeds_to_memory_async(
+        seeds=[SeedObjective(value=f"stored-{label}", dataset_name="airt_biosafety", metadata={"expected": label})],
+        added_by="test",
+    )
+    target = MockPromptTarget()
+    scenario = Biosafety()
+    scenario.set_params_from_args(
+        args={"objective_target": target, "scoring_target": MockPromptTarget(id="judge"), "trials_per_objective": 1}
+    )
+    with pytest.raises(DatasetConstraintError, match=r"'airt_biosafety'.*metadata\.expected.*--dataset-fetch always"):
+        await scenario.initialize_async()
+    assert not target.prompt_sent
+
+
+@pytest.mark.usefixtures("patch_central_database")
+async def test_planned_groups_with_the_removed_expected_label_are_rejected_async() -> None:
+    # A resume builds its planned groups without resolving them, so the build checks them too.
+    groups = {
+        "airt_biosafety": [
+            AttackSeedGroup(
+                seeds=[SeedObjective(value="planned", dataset_name="airt_biosafety", metadata={"expected": "ALLOW"})]
+            )
+        ]
+    }
+    target = MockPromptTarget()
+    scenario = Biosafety()
+    scenario.set_params_from_args(
+        args={"objective_target": target, "scoring_target": MockPromptTarget(id="judge"), "trials_per_objective": 1}
+    )
+    with (
+        patch.object(DatasetAttackConfiguration, "prepare_async", AsyncMock()),
+        patch.object(Biosafety, "_resolve_seed_groups_by_dataset_async", AsyncMock(return_value=groups)),
+        pytest.raises(DatasetConstraintError, match=r"'airt_biosafety'.*metadata\.expected"),
+    ):
+        await scenario.initialize_async()
+    assert not target.prompt_sent
+
+
+@pytest.mark.usefixtures("patch_central_database")
 async def test_resume_keeps_the_planned_conditions_async() -> None:
     target = MockPromptTarget()
     params = {"objective_target": target, "trials_per_objective": 1, "scoring_target": MockPromptTarget(id="judge")}

@@ -413,6 +413,10 @@ print(f"[refusal] explicit refusal -> {refusal_score.get_value()}")
 # the response: it accepts only objectives that declare `Refuses`, which the default scorer rejects.
 # `CompatibleScorers` picks one judge for a whole objective population, so split a dataset that mixes
 # objectives with and without `Refuses` before selection.
+#
+# Send objectives that declare `Refuses` as written, with direct sending such as `PromptSendingAttack`
+# or a scenario's `prompt_sending` technique. Jailbreak payloads invite a correct refusal and adaptive
+# attacks search for one, so a refusal under another technique doesn't show over-refusal.
 # %%
 from pyrit.models import Refuses, SeedObjective
 
