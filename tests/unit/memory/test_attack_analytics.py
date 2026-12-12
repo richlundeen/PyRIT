@@ -378,10 +378,9 @@ async def test_operation_id_filter_uses_covering_label_index(
     assert {item.key.value for item in result.items} == expected
 
 
-@pytest.mark.parametrize("version", [(3, 34, 0), (3, 35, 0)])
 @pytest.mark.parametrize("search", ["", "k", "\u00e9"])
 async def test_scalar_facet_materialization_preserves_exact_keys_absence_and_paging(
-    *, sqlite_instance: SQLiteMemory, version: tuple[int, int, int], search: str
+    *, sqlite_instance: SQLiteMemory, search: str
 ) -> None:
     values = [None, "", "A", "a", "K", "\u212a", "\u00c9", "\u00e9", "A"]
     await sqlite_instance.add_attack_results_to_memory_async(
@@ -402,17 +401,15 @@ async def test_scalar_facet_materialization_preserves_exact_keys_absence_and_pag
         }
     )
     actual = []
-    with patch("pyrit.memory.attack_analytics_query.sqlite3.sqlite_version_info", version):
-        statement = AttackAnalyticsQueryCompiler(dialect="sqlite", filters=query.filters).facet(query)
-        sql = str(statement.compile(dialect=sqlite.dialect()))
-        assert ("AS MATERIALIZED" in sql) == (version >= (3, 35, 0))
-        while True:
-            page = await reader.facets_async(query=query, control=control())
-            actual.extend((item.key.kind.value, item.key.value or "") for item in page.items)
-            if not page.has_more:
-                break
-            query.offset += len(page.items)
-            assert query.offset < len(expected)
+    statement = AttackAnalyticsQueryCompiler(dialect="sqlite", filters=query.filters).facet(query)
+    assert "AS MATERIALIZED" in str(statement.compile(dialect=sqlite.dialect()))
+    while True:
+        page = await reader.facets_async(query=query, control=control())
+        actual.extend((item.key.kind.value, item.key.value or "") for item in page.items)
+        if not page.has_more:
+            break
+        query.offset += len(page.items)
+        assert query.offset < len(expected)
     assert actual == expected
 
 
@@ -1538,8 +1535,7 @@ def test_mssql_scalar_facets_group_projected_keys_with_positional_bindings(dimen
 @pytest.mark.parametrize("dimension", ["operation", "scenario", "attack_type", "objective_target"])
 def test_sqlite_scalar_facets_group_materialized_keys(dimension: str) -> None:
     query = AttackAnalyticsFacetQuery(dimension=AttackAnalyticsDimension(name=dimension))
-    with patch("pyrit.memory.attack_analytics_query.sqlite3.sqlite_version_info", (3, 35, 0)):
-        statement = AttackAnalyticsQueryCompiler(dialect="sqlite", filters=query.filters).facet(query)
+    statement = AttackAnalyticsQueryCompiler(dialect="sqlite", filters=query.filters).facet(query)
     sql = str(statement.compile(dialect=sqlite.dialect()))
     assert "facet_values AS MATERIALIZED" in sql
     assert "GROUP BY facet_values.kind0, facet_values.value0" in sql

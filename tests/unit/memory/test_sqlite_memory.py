@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import ARRAY, DateTime, Integer, String, create_engine, event, inspect, select, text
@@ -82,7 +82,6 @@ def test_conversation_data_schema(sqlite_instance):
         "sequence",
         "timestamp",
         "prompt_metadata",
-        "converter_identifiers",
         "original_value_data_type",
         "original_value",
         "original_value_sha256",
@@ -119,7 +118,6 @@ def test_conversation_data_column_types(sqlite_instance):
         "sequence": Integer,
         "timestamp": DateTime,
         "prompt_metadata": (String, JSON),
-        "converter_identifiers": (String, JSON),
         "response_error": String,
         "original_value_data_type": String,
         "original_value": String,
@@ -257,7 +255,7 @@ def test_run_schema_migrations_fails_pre_alembic_like_schema() -> None:
     Validate strict behavior for unsupported legacy schemas.
 
     This schema shape intentionally resembles an older pre-Alembic layout where
-    newer columns (e.g. pyrit_version, converter_identifiers) are absent.
+    newer columns (e.g. pyrit_version) are absent.
     Such databases are intentionally unsupported and must fail migration checks.
     """
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -1405,6 +1403,21 @@ async def isolated_memory_factory():
             await memory.dispose_engine_async()
         Singleton._instances.clear()
         Singleton._instances.update(saved)
+
+
+def test_sqlite_older_than_3_35_fails_before_opening_the_database(isolated_memory_factory, tmp_path):
+    database = tmp_path / "pyrit.db"
+    with (
+        patch.object(sqlite3, "sqlite_version", "3.34.1"),
+        patch.object(sqlite3, "sqlite_version_info", (3, 34, 1)),
+        pytest.raises(
+            RuntimeError,
+            match=r"requires SQLite 3\.35\.0 or newer, but this Python links SQLite 3\.34\.1\. "
+            r"Use a uv- or conda-managed Python",
+        ),
+    ):
+        isolated_memory_factory(db_path=database)
+    assert not database.exists()
 
 
 def test_legacy_in_memory_database_serializes_sessions_across_threads(isolated_memory_factory):

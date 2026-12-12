@@ -197,8 +197,6 @@ async def test_compaction_keeps_embedded_attack_target_and_converter_metadata(
                 id=scenario_id,
                 scenario_name="Metadata scenario",
                 pyrit_version="test",
-                scenario_identifier={},
-                objective_target_identifier={},
                 completion_time=result.timestamp,
                 timestamp=result.timestamp,
             )

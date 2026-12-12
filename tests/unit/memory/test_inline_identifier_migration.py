@@ -1,0 +1,1644 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT license.
+
+"""Revision b8e2d4f6a0c3 links every inline identifier before dropping the inline columns."""
+
+import importlib
+import json
+import os
+import tempfile
+import uuid
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import IntegrityError
+
+from pyrit.common import Singleton
+from pyrit.memory import SQLiteMemory
+from pyrit.memory.memory_models import LEGACY_PYRIT_VERSION, _load_identifier
+from pyrit.memory.migration import run_schema_migrations
+from pyrit.models import (
+    Acquisition,
+    ComponentIdentifier,
+    IdentifierFilter,
+    IdentifierType,
+    MessagePiece,
+    ObjectiveTargetEvaluationIdentifier,
+    Observation,
+    ScenarioEvaluationIdentifier,
+    ScenarioIdentifier,
+    ScorerEvaluationIdentifier,
+    ToolEventsObservationPayload,
+    TraceCoverage,
+    TraceScorable,
+)
+
+_PREVIOUS_REVISION = "9eb25f4dd8ef"
+_REVISION = "b8e2d4f6a0c3"
+_V1_IDENTIFIERS = "pyrit.memory.alembic.versions.e5f7a9c1b3d2_add_identifiers_tables"
+_CURRENT_EVAL_HASH = "c" * 64
+_OLDER_EVAL_HASH = "b" * 64
+
+_SCORER = ComponentIdentifier(
+    class_name="SelfAskTrueFalseScorer",
+    class_module="pyrit.score",
+    params={"scorer_type": "true_false"},
+    children={
+        "prompt_target": ComponentIdentifier(
+            class_name="OpenAIChatTarget", class_module="pyrit.prompt_target", params={"model_name": "gpt-4o"}
+        )
+    },
+)
+_UNLINKED_SCORER = ComponentIdentifier(
+    class_name="SubStringScorer", class_module="pyrit.score", params={"substring": "molotov"}
+)
+_PRE_V1_SCORER = {"__type__": "SubStringScorer", "__module__": "pyrit.score.substring_scorer", "substring": "legacy"}
+
+
+def _config(connection: Connection) -> Config:
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).resolve().parents[3] / "pyrit" / "memory" / "alembic"))
+    config.attributes["connection"] = connection
+    return config
+
+
+def _insert_score(connection: Connection, *, inline: str, identifier_hash: str | None = None) -> str:
+    score_id = str(uuid.uuid4())
+    connection.execute(
+        text(
+            'INSERT INTO "ScoreEntries" (id, score_value, score_type, score_metadata, scorer_class_identifier, '
+            "scorer_identifier_hash, timestamp, is_intermediate, status, pyrit_version) "
+            "VALUES (:id, 'true', 'true_false', '{}', :inline, :hash, '2026-12-01', 0, 'complete', '1.0.0')"
+        ),
+        {"id": score_id, "inline": inline, "hash": identifier_hash},
+    )
+    return score_id
+
+
+def _seed(connection: Connection) -> dict[str, str]:
+    """Seed current, older-rules, never-linked, pre-v1.0, unreadable, and empty score rows."""
+    connection.execute(
+        text(
+            'INSERT INTO "ScorerIdentifiers" (hash, class_name, class_module, identifier_json, pyrit_version) '
+            "VALUES (:hash, :class_name, 'pyrit.score', :json, '1.0.0')"
+        ),
+        {
+            "hash": _SCORER.hash,
+            "class_name": _SCORER.class_name,
+            "json": json.dumps(_SCORER.with_eval_hash(_OLDER_EVAL_HASH).model_dump()),
+        },
+    )
+    return {
+        "older_rules": _insert_score(
+            connection,
+            inline=json.dumps(_SCORER.with_eval_hash(_OLDER_EVAL_HASH).model_dump()),
+            identifier_hash=_SCORER.hash,
+        ),
+        "current": _insert_score(
+            connection,
+            inline=json.dumps(_SCORER.with_eval_hash(_CURRENT_EVAL_HASH).model_dump()),
+            identifier_hash=_SCORER.hash,
+        ),
+        "never_linked": _insert_score(
+            connection, inline=json.dumps(_UNLINKED_SCORER.with_eval_hash(_CURRENT_EVAL_HASH).model_dump())
+        ),
+        "pre_v1": _insert_score(connection, inline=json.dumps(_PRE_V1_SCORER)),
+        "unreadable": _insert_score(connection, inline="not-json"),
+        "empty": _insert_score(connection, inline="{}"),
+    }
+
+
+@pytest.fixture
+def seeded_database() -> Iterator[tuple[Engine, str, dict[str, str], dict[str, str]]]:
+    """A SQLite database at the previous head with seeded scores and their inline values."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = os.path.join(temp_dir, "inline-identifiers.db")
+        engine = create_engine(f"sqlite:///{db_path}")
+        try:
+            with engine.begin() as connection:
+                command.upgrade(_config(connection), _PREVIOUS_REVISION)
+                score_ids = _seed(connection)
+                inline_values = dict(
+                    connection.execute(text('SELECT id, scorer_class_identifier FROM "ScoreEntries"')).fetchall()
+                )
+            yield engine, db_path, score_ids, inline_values
+        finally:
+            engine.dispose()
+
+
+async def _read_scores(db_path: str, **filters):
+    # SQLiteMemory is a singleton, so build a fresh one for this file and leave any shared one alone.
+    with patch.dict(Singleton._instances):
+        Singleton._instances.pop(SQLiteMemory, None)
+        memory = SQLiteMemory(db_path=db_path)
+        try:
+            return await memory.get_scores_async(**filters)
+        finally:
+            await memory.dispose_engine_async()
+
+
+def test_upgrade_links_every_inline_identifier_and_drops_the_column(seeded_database, capsys):
+    engine, _, score_ids, _ = seeded_database
+
+    run_schema_migrations(engine=engine)
+
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("ScoreEntries")}
+        links = dict(connection.execute(text('SELECT id, scorer_identifier_hash FROM "ScoreEntries"')).fetchall())
+        sentinel = connection.execute(
+            text('SELECT identifier_json FROM "ScorerIdentifiers" WHERE hash = :hash'),
+            {"hash": links[score_ids["unreadable"]]},
+        ).scalar_one()
+    assert "scorer_class_identifier" not in columns
+    assert links[score_ids["current"]] == links[score_ids["older_rules"]] == _SCORER.hash
+    assert links[score_ids["never_linked"]] == _UNLINKED_SCORER.hash
+    assert links[score_ids["pre_v1"]] is not None
+    assert links[score_ids["empty"]] is None
+    assert json.loads(sentinel) == {"__pyrit_legacy_unsupported_identifier__": "not-json"}
+    assert (
+        "ScoreEntries.scorer_class_identifier: linked 1 row(s) by their recorded hash and 1 legacy row(s) "
+        "without one, and kept 1 unreadable value(s) in sentinel rows; 1 row(s) record no identifier."
+    ) in capsys.readouterr().out
+
+
+async def test_upgraded_scores_read_the_identifiers_they_stored_inline(seeded_database):
+    engine, db_path, score_ids, inline_values = seeded_database
+    run_schema_migrations(engine=engine, silent=True)
+
+    scores = {str(score.id): score for score in await _read_scores(db_path, score_ids=list(score_ids.values()))}
+
+    for name in ("current", "older_rules", "never_linked", "pre_v1"):
+        score_id = score_ids[name]
+        expected = _load_identifier(
+            json.loads(inline_values[score_id]), pyrit_version="1.0.0", eval_identifier_cls=ScorerEvaluationIdentifier
+        )
+        assert scores[score_id].scorer_class_identifier == expected
+        assert scores[score_id].scorer_class_identifier.model_dump() == expected.model_dump()
+    assert scores[score_ids["pre_v1"]].scorer_class_identifier.params == {"substring": "legacy"}
+    assert scores[score_ids["unreadable"]].scorer_class_identifier is None
+    assert scores[score_ids["empty"]].scorer_class_identifier is None
+
+
+@pytest.mark.parametrize("eval_hash", [_CURRENT_EVAL_HASH, _OLDER_EVAL_HASH])
+async def test_upgraded_eval_hash_filters_return_the_rows_inline_filters_returned(seeded_database, eval_hash):
+    engine, db_path, _, _ = seeded_database
+    with engine.connect() as connection:
+        inline_matches = set(
+            connection.execute(
+                text(
+                    'SELECT id FROM "ScoreEntries" WHERE json_valid(scorer_class_identifier) '
+                    "AND json_extract(scorer_class_identifier, '$.eval_hash') = :eval_hash"
+                ),
+                {"eval_hash": eval_hash},
+            ).scalars()
+        )
+    run_schema_migrations(engine=engine, silent=True)
+
+    scores = await _read_scores(
+        db_path,
+        identifier_filters=[
+            IdentifierFilter(identifier_type=IdentifierType.SCORER, property_path="$.eval_hash", value=eval_hash)
+        ],
+    )
+
+    assert {str(score.id) for score in scores} == inline_matches
+    assert len(inline_matches) == (2 if eval_hash == _CURRENT_EVAL_HASH else 1)
+
+
+def test_upgrade_keeps_the_column_when_a_row_cannot_be_linked(seeded_database):
+    engine, _, _, _ = seeded_database
+    v1_identifiers = importlib.import_module(_V1_IDENTIFIERS)
+
+    with (
+        patch.object(v1_identifiers, "_update_identifier_row_links", return_value=(0, 0)),
+        pytest.raises(RuntimeError, match=r"3 ScoreEntries\.scorer_class_identifier value\(s\) could not be linked"),
+    ):
+        run_schema_migrations(engine=engine, silent=True)
+
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("ScoreEntries")}
+    assert "scorer_class_identifier" in columns
+
+
+def test_downgrade_restores_each_score_inline_identifier_with_its_eval_hash(seeded_database):
+    engine, _, score_ids, inline_values = seeded_database
+    run_schema_migrations(engine=engine, silent=True)
+
+    with engine.begin() as connection:
+        command.downgrade(_config(connection), _PREVIOUS_REVISION)
+        columns = {column["name"]: column for column in inspect(connection).get_columns("ScoreEntries")}
+        restored = dict(connection.execute(text('SELECT id, scorer_class_identifier FROM "ScoreEntries"')).fetchall())
+
+    assert "scorer_eval_hash" not in columns
+    assert columns["scorer_class_identifier"]["nullable"] is False
+    for name in ("current", "older_rules", "never_linked", "pre_v1", "empty"):
+        assert json.loads(restored[score_ids[name]]) == json.loads(inline_values[score_ids[name]])
+    assert json.loads(restored[score_ids["unreadable"]]) == {"__pyrit_legacy_unsupported_identifier__": "not-json"}
+
+
+_TRACE_SCOPE = TraceScorable(trace_ids=("1" * 32,))
+
+
+def _judge(pyrit_version: str) -> ComponentIdentifier:
+    """A judging scorer as an observation source, written by ``pyrit_version`` with the current eval hash."""
+    target = ComponentIdentifier(
+        class_name="OpenAIChatTarget",
+        class_module="pyrit.prompt_target",
+        params={"model_name": "gpt-4o"},
+        pyrit_version=pyrit_version,
+    )
+    return ComponentIdentifier(
+        class_name="DecisionScorer",
+        class_module="pyrit.score",
+        params={"scorer_type": "float_scale"},
+        children={"prompt_target": target},
+        pyrit_version=pyrit_version,
+    ).with_eval_hash(_CURRENT_EVAL_HASH)
+
+
+_JUDGE = _judge("1.0.0")
+_MESSAGE_PROGRAM_CONVERTER = ComponentIdentifier(
+    class_name="FencedCodeConverter", class_module="pyrit.converter", params={"languages": ["py"]}
+)
+_PROGRAM_SOURCE = ComponentIdentifier(
+    class_name="ProgramExecutionSource",
+    class_module="pyrit.score.observation.program_execution_source",
+    params={"acquisition_version": 3},
+    children={
+        "client": ComponentIdentifier(class_name="DockerExecutionClient", class_module="pyrit._code_execution"),
+        "message_program_converter": _MESSAGE_PROGRAM_CONVERTER,
+    },
+)
+_HASHLESS_SOURCE = {"class_name": "ConversationSource", "class_module": "pyrit.score", "snapshot_version": 1}
+
+
+def _insert_observation(connection: Connection, *, observation_id: int, inline: str, pyrit_version: str) -> str:
+    observation = Observation(
+        source_identifier=_PROGRAM_SOURCE,
+        acquisition=Acquisition.UNAVAILABLE,
+        scorable=_TRACE_SCOPE,
+        payload=ToolEventsObservationPayload(scope=_TRACE_SCOPE, coverage=TraceCoverage(reasons=("no spans",))),
+    ).model_dump(mode="json")
+    # Fixed ids order the rows, so the first observation of a shared source writes its identifier row.
+    row_id = str(uuid.UUID(int=observation_id))
+    connection.execute(
+        text(
+            'INSERT INTO "ObservationEntries" (id, source_identifier, acquisition, observed_at, scorable, payload, '
+            "metadata, pyrit_version) "
+            "VALUES (:id, :inline, 'unavailable', '2026-12-01', :scorable, :payload, '{}', :pyrit_version)"
+        ),
+        {
+            "id": row_id,
+            "inline": inline,
+            "scorable": json.dumps(observation["scorable"]),
+            "payload": json.dumps(observation["payload"]),
+            "pyrit_version": pyrit_version,
+        },
+    )
+    return row_id
+
+
+def _seed_observations(connection: Connection) -> dict[str, str]:
+    """Seed observations of one judging scorer from two versions, a program source, and unlinkable values."""
+    rows = {
+        "judgment": (_JUDGE.model_dump_json(), "1.0.0"),
+        "newer_judgment": (_judge("1.1.0").model_dump_json(), "1.1.0"),
+        "program": (_PROGRAM_SOURCE.model_dump_json(), "1.2.0"),
+        "hashless": (json.dumps(_HASHLESS_SOURCE), "1.2.0"),
+        "unreadable": ("not-json", "1.2.0"),
+        "empty": ("{}", "1.2.0"),
+    }
+    return {
+        name: _insert_observation(connection, observation_id=position, inline=inline, pyrit_version=version)
+        for position, (name, (inline, version)) in enumerate(rows.items(), start=1)
+    }
+
+
+def _triggers(connection: Connection) -> set[tuple[str, str]]:
+    return set(connection.execute(text("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")).fetchall())
+
+
+@pytest.fixture
+def seeded_observations() -> Iterator[tuple[Engine, str, dict[str, str], dict[str, tuple[str, str]]]]:
+    """A SQLite database at the previous head with seeded observations, their inline values, and versions."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = os.path.join(temp_dir, "inline-observation-sources.db")
+        engine = create_engine(f"sqlite:///{db_path}")
+        try:
+            with engine.begin() as connection:
+                command.upgrade(_config(connection), _PREVIOUS_REVISION)
+                observation_ids = _seed_observations(connection)
+                inline_values = {
+                    row_id: (inline, version)
+                    for row_id, inline, version in connection.execute(
+                        text('SELECT id, source_identifier, pyrit_version FROM "ObservationEntries"')
+                    ).fetchall()
+                }
+            yield engine, db_path, observation_ids, inline_values
+        finally:
+            engine.dispose()
+
+
+async def _read_observations(db_path: str, observation_ids: list[str]) -> list[Observation]:
+    with patch.dict(Singleton._instances):
+        Singleton._instances.pop(SQLiteMemory, None)
+        memory = SQLiteMemory(db_path=db_path)
+        try:
+            return await memory.get_observations_async(observation_ids=observation_ids)
+        finally:
+            await memory.dispose_engine_async()
+
+
+def test_upgrade_links_every_observation_source_and_drops_the_column(seeded_observations, capsys):
+    engine, _, observation_ids, _ = seeded_observations
+
+    run_schema_migrations(engine=engine)
+
+    with engine.connect() as connection:
+        columns = {column["name"]: column for column in inspect(connection).get_columns("ObservationEntries")}
+        links = dict(connection.execute(text('SELECT id, source_identifier_hash FROM "ObservationEntries"')).fetchall())
+        stored = {
+            identifier_hash: (json.loads(identifier_json), converter_hash)
+            for identifier_hash, identifier_json, converter_hash in connection.execute(
+                text('SELECT hash, identifier_json, message_program_converter_hash FROM "ObservationSourceIdentifiers"')
+            ).fetchall()
+        }
+        converter_rows = connection.execute(
+            text('SELECT COUNT(*) FROM "ConverterIdentifiers" WHERE hash = :hash'),
+            {"hash": _MESSAGE_PROGRAM_CONVERTER.hash},
+        ).scalar_one()
+    assert "source_identifier" not in columns
+    assert columns["source_identifier_hash"]["nullable"] is False
+    assert links[observation_ids["judgment"]] == links[observation_ids["newer_judgment"]] == _JUDGE.hash
+    assert stored[_JUDGE.hash][0] == json.loads(_JUDGE.model_dump_json())
+    assert stored[links[observation_ids["program"]]][1] == _MESSAGE_PROGRAM_CONVERTER.hash
+    assert converter_rows == 1
+    assert stored[links[observation_ids["hashless"]]][0] == _HASHLESS_SOURCE
+    assert stored[links[observation_ids["unreadable"]]][0] == {"__pyrit_legacy_unsupported_identifier__": "not-json"}
+    assert stored[links[observation_ids["empty"]]][0] == {}
+    assert (
+        "ObservationEntries.source_identifier: linked 3 row(s) by their recorded hash and 2 legacy row(s) "
+        "without one, and kept 1 unreadable value(s) in sentinel rows; 0 row(s) record no identifier."
+    ) in capsys.readouterr().out
+
+
+async def test_upgraded_observations_read_the_source_identifiers_they_stored_inline(seeded_observations):
+    engine, db_path, observation_ids, inline_values = seeded_observations
+    run_schema_migrations(engine=engine, silent=True)
+    names = ("judgment", "newer_judgment", "program", "hashless")
+
+    stored = await _read_observations(db_path, [observation_ids[name] for name in names])
+
+    for name, observation in zip(names, stored, strict=True):
+        inline, version = inline_values[observation_ids[name]]
+        expected = _load_identifier(json.loads(inline), pyrit_version=version)
+        assert observation.source_identifier == expected
+        assert observation.source_identifier.pyrit_version == version
+        assert observation.source_identifier.eval_hash == expected.eval_hash
+        if name != "newer_judgment":
+            assert observation.source_identifier.model_dump() == expected.model_dump()
+
+
+@pytest.mark.parametrize("name", ["unreadable", "empty"])
+async def test_upgraded_observations_without_a_readable_source_fail_loudly(seeded_observations, name):
+    engine, db_path, observation_ids, _ = seeded_observations
+    run_schema_migrations(engine=engine, silent=True)
+
+    with pytest.raises(ValueError, match="has no source identifier"):
+        await _read_observations(db_path, [observation_ids[name]])
+
+
+def test_upgrade_keeps_the_observation_column_when_a_row_cannot_be_linked(seeded_observations):
+    engine, _, _, _ = seeded_observations
+    v1_identifiers = importlib.import_module(_V1_IDENTIFIERS)
+
+    with (
+        patch.object(v1_identifiers, "_update_identifier_row_links", return_value=(0, 0)),
+        pytest.raises(RuntimeError, match=r"6 ObservationEntries\.source_identifier value\(s\) could not be linked"),
+    ):
+        run_schema_migrations(engine=engine, silent=True)
+
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("ObservationEntries")}
+    assert "source_identifier" in columns
+
+
+def test_upgrade_and_downgrade_keep_the_sqlite_observation_evidence_triggers(seeded_observations):
+    engine, _, _, _ = seeded_observations
+    with engine.connect() as connection:
+        before = _triggers(connection)
+
+    run_schema_migrations(engine=engine, silent=True)
+    with engine.connect() as connection:
+        upgraded = _triggers(connection)
+    with engine.begin() as connection:
+        command.downgrade(_config(connection), _PREVIOUS_REVISION)
+        downgraded = _triggers(connection)
+
+    assert {name for name, _ in before} >= {"trg_observation_prompt_immutable_update"}
+    assert upgraded == before
+    assert downgraded == before
+
+
+def test_downgrade_restores_each_observation_inline_source_identifier(seeded_observations):
+    engine, _, observation_ids, inline_values = seeded_observations
+    run_schema_migrations(engine=engine, silent=True)
+
+    with engine.begin() as connection:
+        command.downgrade(_config(connection), _PREVIOUS_REVISION)
+        columns = {column["name"]: column for column in inspect(connection).get_columns("ObservationEntries")}
+        tables = set(inspect(connection).get_table_names())
+        restored = dict(connection.execute(text('SELECT id, source_identifier FROM "ObservationEntries"')).fetchall())
+
+    assert "ObservationSourceIdentifiers" not in tables
+    assert "source_identifier_hash" not in columns
+    assert columns["source_identifier"]["nullable"] is False
+    for name in ("judgment", "program", "hashless", "empty"):
+        observation_id = observation_ids[name]
+        assert json.loads(restored[observation_id]) == json.loads(inline_values[observation_id][0])
+    # Observations of one source share its first writer's row, so the newer one gets that value back.
+    assert json.loads(restored[observation_ids["newer_judgment"]]) == json.loads(_JUDGE.model_dump_json())
+    assert json.loads(restored[observation_ids["unreadable"]]) == {
+        "__pyrit_legacy_unsupported_identifier__": "not-json"
+    }
+
+
+def _chat_target(model_name: str = "gpt-4o", *, pyrit_version: str = "1.0.0") -> ComponentIdentifier:
+    return ComponentIdentifier(
+        class_name="OpenAIChatTarget",
+        class_module="pyrit.prompt_target",
+        params={"endpoint": "https://example.invalid/openai/v1", "model_name": model_name},
+        pyrit_version=pyrit_version,
+    )
+
+
+_CHAT_TARGET = _chat_target()
+_MULTI_TARGET = ComponentIdentifier(
+    class_name="RoundRobinTarget",
+    class_module="pyrit.prompt_target",
+    children={"targets": [_chat_target("gpt-a"), _chat_target("gpt-b")]},
+    pyrit_version="1.0.0",
+)
+_PRE_V1_TARGET = {
+    "__type__": "OpenAIChatTarget",
+    "__module__": "pyrit.prompt_target.openai.openai_chat_target",
+    "endpoint": "https://legacy.invalid",
+    "model_name": "gpt-35",
+}
+_PROBE_TARGET = _chat_target("phi-4")
+
+
+def _seed_conversations(connection: Connection) -> dict[str, str]:
+    """Seed linked conversations of one target from two versions, never-linked, pre-v1.0, and unlinkable rows."""
+    connection.execute(
+        text(
+            'INSERT INTO "TargetIdentifiers" (hash, class_name, class_module, identifier_json, pyrit_version) '
+            "VALUES (:hash, 'OpenAIChatTarget', 'pyrit.prompt_target', :json, '1.0.0')"
+        ),
+        {"hash": _CHAT_TARGET.hash, "json": _CHAT_TARGET.model_dump_json()},
+    )
+    rows = {
+        "current": (_CHAT_TARGET.model_dump_json(), _CHAT_TARGET.hash, "1.0.0"),
+        "newer": (_chat_target(pyrit_version="1.1.0").model_dump_json(), _CHAT_TARGET.hash, "1.1.0"),
+        "never_linked": (_MULTI_TARGET.model_dump_json(), None, "1.0.0"),
+        "pre_v1": (json.dumps(_PRE_V1_TARGET), None, None),
+        "unreadable": ("not-json", None, "1.0.0"),
+        "empty": ("{}", None, "1.0.0"),
+        "null": (None, None, "1.0.0"),
+        # SQLite never limited conversation ids to 36 characters.
+        "long_id": (_PROBE_TARGET.model_dump_json(), None, "1.0.0"),
+    }
+    conversation_ids = {name: f"conversation-{position}-{name}" for position, name in enumerate(rows, start=1)}
+    conversation_ids["long_id"] = f"capability-probe-{uuid.UUID(int=8)}"
+    for name, (inline, identifier_hash, pyrit_version) in rows.items():
+        connection.execute(
+            text(
+                'INSERT INTO "Conversations" '
+                "(conversation_id, target_identifier, target_identifier_hash, pyrit_version) "
+                "VALUES (:id, :inline, :hash, :pyrit_version)"
+            ),
+            {"id": conversation_ids[name], "inline": inline, "hash": identifier_hash, "pyrit_version": pyrit_version},
+        )
+    return conversation_ids
+
+
+@pytest.fixture
+def seeded_conversations() -> Iterator[tuple[Engine, str, dict[str, str], dict[str, tuple[str | None, str | None]]]]:
+    """A SQLite database at the previous head with seeded conversations, their inline targets, and versions."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = os.path.join(temp_dir, "inline-conversation-targets.db")
+        engine = create_engine(f"sqlite:///{db_path}")
+        try:
+            with engine.begin() as connection:
+                command.upgrade(_config(connection), _PREVIOUS_REVISION)
+                conversation_ids = _seed_conversations(connection)
+                inline_values = {
+                    conversation_id: (inline, version)
+                    for conversation_id, inline, version in connection.execute(
+                        text('SELECT conversation_id, target_identifier, pyrit_version FROM "Conversations"')
+                    ).fetchall()
+                }
+            yield engine, db_path, conversation_ids, inline_values
+        finally:
+            engine.dispose()
+
+
+@asynccontextmanager
+async def _conversation_memory(db_path: str) -> AsyncGenerator[SQLiteMemory, None]:
+    with patch.dict(Singleton._instances):
+        Singleton._instances.pop(SQLiteMemory, None)
+        memory = SQLiteMemory(db_path=db_path)
+        try:
+            yield memory
+        finally:
+            await memory.dispose_engine_async()
+
+
+def test_upgrade_links_every_conversation_target_and_drops_the_column(seeded_conversations, capsys):
+    engine, _, conversation_ids, _ = seeded_conversations
+
+    run_schema_migrations(engine=engine)
+
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("Conversations")}
+        links = dict(
+            connection.execute(text('SELECT conversation_id, target_identifier_hash FROM "Conversations"')).fetchall()
+        )
+        stored = {
+            identifier_hash: (json.loads(identifier_json), class_name)
+            for identifier_hash, identifier_json, class_name in connection.execute(
+                text('SELECT hash, identifier_json, class_name FROM "TargetIdentifiers"')
+            )
+        }
+        edges = connection.execute(
+            text('SELECT position, child_hash FROM "TargetIdentifierChildren" WHERE parent_hash = :hash'),
+            {"hash": _MULTI_TARGET.hash},
+        ).fetchall()
+    assert "target_identifier" not in columns
+    assert links[conversation_ids["current"]] == links[conversation_ids["newer"]] == _CHAT_TARGET.hash
+    assert links[conversation_ids["never_linked"]] == _MULTI_TARGET.hash
+    assert sorted(edges) == [(0, _chat_target("gpt-a").hash), (1, _chat_target("gpt-b").hash)]
+    assert links[conversation_ids["long_id"]] == _PROBE_TARGET.hash
+    assert stored[links[conversation_ids["pre_v1"]]] == (_PRE_V1_TARGET, "OpenAIChatTarget")
+    assert stored[links[conversation_ids["unreadable"]]][0] == {"__pyrit_legacy_unsupported_identifier__": "not-json"}
+    assert links[conversation_ids["empty"]] is None
+    assert links[conversation_ids["null"]] is None
+    assert (
+        "Conversations.target_identifier: linked 2 row(s) by their recorded hash and 1 legacy row(s) "
+        "without one, and kept 1 unreadable value(s) in sentinel rows; 1 row(s) record no identifier."
+    ) in capsys.readouterr().out
+
+
+async def test_upgraded_conversations_read_the_targets_they_stored_inline(seeded_conversations):
+    engine, db_path, conversation_ids, inline_values = seeded_conversations
+    run_schema_migrations(engine=engine, silent=True)
+
+    async with _conversation_memory(db_path) as memory:
+        stored = {
+            name: await memory.get_conversation_metadata_async(conversation_id=conversation_id)
+            for name, conversation_id in conversation_ids.items()
+        }
+
+    for name in ("current", "newer", "never_linked", "pre_v1", "long_id"):
+        inline, version = inline_values[conversation_ids[name]]
+        expected = _load_identifier(json.loads(inline), pyrit_version=version or LEGACY_PYRIT_VERSION)
+        assert stored[name].target_identifier == expected
+        assert stored[name].target_identifier.model_dump() == expected.model_dump()
+    assert stored["pre_v1"].target_identifier.params == {"endpoint": "https://legacy.invalid", "model_name": "gpt-35"}
+    for name in ("unreadable", "empty", "null"):
+        assert stored[name].target_identifier is None
+
+
+@pytest.mark.parametrize(
+    ("property_path", "value", "inline_match_count"),
+    [
+        ("$.eval_hash", ObjectiveTargetEvaluationIdentifier(_CHAT_TARGET).eval_hash, 0),
+        ("$.pyrit_version", "1.1.0", 1),
+        ("$.model_name", "gpt-4o", 2),
+        ("$.class_name", "RoundRobinTarget", 1),
+    ],
+)
+async def test_upgraded_target_filters_return_the_conversations_inline_filters_returned(
+    seeded_conversations, property_path, value, inline_match_count
+):
+    engine, db_path, conversation_ids, _ = seeded_conversations
+    with engine.connect() as connection:
+        inline_matches = set(
+            connection.execute(
+                text(
+                    'SELECT conversation_id FROM "Conversations" WHERE json_valid(target_identifier) '
+                    "AND json_extract(target_identifier, :path) = :value"
+                ),
+                {"path": property_path, "value": value},
+            ).scalars()
+        )
+    run_schema_migrations(engine=engine, silent=True)
+
+    async with _conversation_memory(db_path) as memory:
+        await memory.add_message_pieces_to_memory_async(
+            message_pieces=[
+                MessagePiece(role="user", original_value="hello", conversation_id=conversation_id)
+                for conversation_id in conversation_ids.values()
+            ]
+        )
+        pieces = await memory.get_message_pieces_async(
+            identifier_filters=[
+                IdentifierFilter(identifier_type=IdentifierType.TARGET, property_path=property_path, value=value)
+            ]
+        )
+
+    assert {piece.conversation_id for piece in pieces} == inline_matches
+    assert len(inline_matches) == inline_match_count
+
+
+def test_upgrade_keeps_the_conversation_column_when_a_row_cannot_be_linked(seeded_conversations):
+    engine, _, _, _ = seeded_conversations
+    v1_identifiers = importlib.import_module(_V1_IDENTIFIERS)
+
+    with (
+        patch.object(v1_identifiers, "_update_conversation_target_links", return_value=(0, 0)),
+        pytest.raises(RuntimeError, match=r"4 Conversations\.target_identifier value\(s\) could not be linked"),
+    ):
+        run_schema_migrations(engine=engine, silent=True)
+
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("Conversations")}
+    assert "target_identifier" in columns
+
+
+def test_downgrade_restores_each_conversation_inline_target(seeded_conversations):
+    engine, _, conversation_ids, inline_values = seeded_conversations
+    run_schema_migrations(engine=engine, silent=True)
+
+    with engine.begin() as connection:
+        command.downgrade(_config(connection), _PREVIOUS_REVISION)
+        columns = {column["name"]: column for column in inspect(connection).get_columns("Conversations")}
+        restored = dict(
+            connection.execute(text('SELECT conversation_id, target_identifier FROM "Conversations"')).fetchall()
+        )
+
+    assert columns["target_identifier"]["nullable"] is True
+    for name in ("current", "never_linked", "pre_v1", "long_id"):
+        conversation_id = conversation_ids[name]
+        assert json.loads(restored[conversation_id]) == json.loads(inline_values[conversation_id][0])
+    # Conversations of one target share its first writer's row, so the newer one gets that value back.
+    assert json.loads(restored[conversation_ids["newer"]]) == json.loads(_CHAT_TARGET.model_dump_json())
+    assert json.loads(restored[conversation_ids["unreadable"]]) == {
+        "__pyrit_legacy_unsupported_identifier__": "not-json"
+    }
+    assert restored[conversation_ids["empty"]] is None
+    assert restored[conversation_ids["null"]] is None
+
+
+def _converter(class_name: str, *, pyrit_version: str = "1.0.0", **options) -> ComponentIdentifier:
+    return ComponentIdentifier(
+        class_name=class_name, class_module="pyrit.prompt_converter", pyrit_version=pyrit_version, **options
+    )
+
+
+def _stored(identifier: ComponentIdentifier) -> dict:
+    return json.loads(identifier.model_dump_json())
+
+
+_BASE64 = _converter("Base64Converter", params={"encoding": "standard"})
+_NEWER_BASE64 = _converter("Base64Converter", params={"encoding": "standard"}, pyrit_version="1.1.0")
+_TRANSLATION = _converter(
+    "TranslationConverter", params={"language": "french"}, children={"converter_target": _chat_target("gpt-4o-mini")}
+)
+_PRE_V1_CONVERTER = {"__type__": "ROT13Converter", "__module__": "pyrit.prompt_converter.rot13_converter"}
+_NOT_A_LIST = json.dumps(_stored(_BASE64))
+
+
+def _seed_pieces(connection: Connection) -> dict[str, str]:
+    """Seed pieces linked in order, linked out of order by the v1.0 backfill, never linked, and unreadable."""
+    connection.execute(
+        text(
+            'INSERT INTO "ConverterIdentifiers" (hash, class_name, class_module, identifier_json, pyrit_version) '
+            "VALUES (:hash, 'Base64Converter', 'pyrit.prompt_converter', :json, '1.0.0')"
+        ),
+        {"hash": _BASE64.hash, "json": _BASE64.model_dump_json()},
+    )
+    base64 = _stored(_BASE64)
+    rows = {
+        "linked": (json.dumps([base64]), [_BASE64.hash], "1.0.0"),
+        "repeated": (json.dumps([base64, base64]), [_BASE64.hash, _BASE64.hash], "1.0.0"),
+        "newer": (json.dumps([_stored(_NEWER_BASE64)]), [_BASE64.hash], "1.1.0"),
+        # The v1.0 backfill skipped the converter without a hash and numbered the rest without it.
+        "renumbered": (json.dumps([_PRE_V1_CONVERTER, base64]), [_BASE64.hash], "1.0.0"),
+        "never_linked": (json.dumps([_stored(_TRANSLATION), base64]), [], "1.0.0"),
+        "pre_v1": (json.dumps([_PRE_V1_CONVERTER]), [], None),
+        "unreadable_element": (json.dumps(["not-a-converter", base64]), [], "1.0.0"),
+        "unreadable": ("not-json", [], "1.0.0"),
+        "not_a_list": (_NOT_A_LIST, [], "1.0.0"),
+        "stale_links": ("[]", [_BASE64.hash], "1.0.0"),
+        "empty": ("[]", [], "1.0.0"),
+        "null": (None, [], "1.0.0"),
+    }
+    # Fixed ids order the pieces, so the migration reads them in this order.
+    piece_ids = {name: str(uuid.UUID(int=position)) for position, name in enumerate(rows, start=1)}
+    for name, (inline, link_hashes, pyrit_version) in rows.items():
+        connection.execute(
+            text(
+                'INSERT INTO "PromptMemoryEntries" (id, role, conversation_id, sequence, timestamp, prompt_metadata, '
+                "converter_identifiers, original_value_data_type, original_value, converted_value_data_type, "
+                "converted_value, original_prompt_id, pyrit_version) "
+                "VALUES (:id, 'user', :conversation_id, 0, '2026-12-01', '{}', :inline, 'text', 'hello', 'text', "
+                "'hello', :id, :pyrit_version)"
+            ),
+            {
+                "id": piece_ids[name],
+                "conversation_id": f"conversation-{name}",
+                "inline": inline,
+                "pyrit_version": pyrit_version,
+            },
+        )
+        for position, link_hash in enumerate(link_hashes):
+            connection.execute(
+                text(
+                    'INSERT INTO "PromptConverterIdentifiers" '
+                    "(prompt_memory_entry_id, position, converter_identifier_hash) VALUES (:id, :position, :hash)"
+                ),
+                {"id": piece_ids[name], "position": position, "hash": link_hash},
+            )
+    return piece_ids
+
+
+@pytest.fixture
+def seeded_pieces() -> Iterator[tuple[Engine, str, dict[str, str], dict[str, tuple[str | None, str | None]]]]:
+    """A SQLite database at the previous head with seeded pieces, their inline converter lists, and versions."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = os.path.join(temp_dir, "inline-message-converters.db")
+        engine = create_engine(f"sqlite:///{db_path}")
+        try:
+            with engine.begin() as connection:
+                command.upgrade(_config(connection), _PREVIOUS_REVISION)
+                piece_ids = _seed_pieces(connection)
+                inline_values = {
+                    piece_id: (inline, version)
+                    for piece_id, inline, version in connection.execute(
+                        text('SELECT id, converter_identifiers, pyrit_version FROM "PromptMemoryEntries"')
+                    ).fetchall()
+                }
+            yield engine, db_path, piece_ids, inline_values
+        finally:
+            engine.dispose()
+
+
+def _piece_links(connection: Connection) -> dict[str, list[str]]:
+    links: dict[str, list[str]] = {}
+    for piece_id, identifier_hash in connection.execute(
+        text(
+            'SELECT prompt_memory_entry_id, converter_identifier_hash FROM "PromptConverterIdentifiers" '
+            "ORDER BY prompt_memory_entry_id, position"
+        )
+    ):
+        links.setdefault(piece_id, []).append(identifier_hash)
+    return links
+
+
+def test_upgrade_links_every_converter_list_in_order_and_drops_the_column(seeded_pieces, capsys):
+    engine, _, piece_ids, _ = seeded_pieces
+    with engine.connect() as connection:
+        indexes_before = sorted(inspect(connection).get_indexes("PromptMemoryEntries"), key=lambda index: index["name"])
+
+    run_schema_migrations(engine=engine)
+
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("PromptMemoryEntries")}
+        indexes_after = sorted(inspect(connection).get_indexes("PromptMemoryEntries"), key=lambda index: index["name"])
+        links = _piece_links(connection)
+        stored = {
+            identifier_hash: (json.loads(identifier_json), class_name, target_hash)
+            for identifier_hash, identifier_json, class_name, target_hash in connection.execute(
+                text('SELECT hash, identifier_json, class_name, converter_target_hash FROM "ConverterIdentifiers"')
+            )
+        }
+    assert "converter_identifiers" not in columns
+    assert indexes_after == indexes_before
+    for name in ("linked", "newer"):
+        assert links[piece_ids[name]] == [_BASE64.hash]
+    assert links[piece_ids["repeated"]] == [_BASE64.hash, _BASE64.hash]
+    legacy_hash, base64_hash = links[piece_ids["renumbered"]]
+    assert (stored[legacy_hash][:2], base64_hash) == ((_PRE_V1_CONVERTER, "ROT13Converter"), _BASE64.hash)
+    assert links[piece_ids["pre_v1"]] == [legacy_hash]
+    assert links[piece_ids["never_linked"]] == [_TRANSLATION.hash, _BASE64.hash]
+    assert stored[_TRANSLATION.hash][2] == _chat_target("gpt-4o-mini").hash
+    sentinel_hash, base64_hash = links[piece_ids["unreadable_element"]]
+    assert (stored[sentinel_hash][0], base64_hash) == (
+        {"__pyrit_legacy_unsupported_identifier__": "not-a-converter"},
+        _BASE64.hash,
+    )
+    (unreadable_hash,) = links[piece_ids["unreadable"]]
+    assert stored[unreadable_hash][0] == {"__pyrit_legacy_unsupported_identifier__": "not-json"}
+    (not_a_list_hash,) = links[piece_ids["not_a_list"]]
+    assert stored[not_a_list_hash][0] == {"__pyrit_legacy_unsupported_identifier__": _NOT_A_LIST}
+    for name in ("stale_links", "empty", "null"):
+        assert piece_ids[name] not in links
+    assert (
+        "PromptMemoryEntries.converter_identifiers: kept 3 piece(s) already linked in order, linked 5 never-linked "
+        "piece(s), and relinked 2 whose links differed from their list; stored 2 converter(s) without a recorded "
+        "hash as written and kept 3 unreadable value(s) in sentinel rows."
+    ) in capsys.readouterr().out
+
+
+async def test_upgraded_pieces_read_the_converters_they_stored_inline(seeded_pieces):
+    engine, db_path, piece_ids, inline_values = seeded_pieces
+    run_schema_migrations(engine=engine, silent=True)
+
+    async with _conversation_memory(db_path) as memory:
+        pieces = await memory.get_message_pieces_async(prompt_ids=list(piece_ids.values()))
+    stored = {str(piece.id): piece.converter_identifiers for piece in pieces}
+
+    for name in ("linked", "repeated", "newer", "renumbered", "never_linked", "pre_v1"):
+        inline, version = inline_values[piece_ids[name]]
+        expected = [
+            _load_identifier(converter, pyrit_version=version or LEGACY_PYRIT_VERSION)
+            for converter in json.loads(inline)
+        ]
+        assert stored[piece_ids[name]] == expected
+        assert [converter.model_dump() for converter in stored[piece_ids[name]]] == [
+            converter.model_dump() for converter in expected
+        ]
+    assert stored[piece_ids["pre_v1"]][0].class_name == "ROT13Converter"
+    # Unreadable values sit in sentinel rows, which readers skip, so the readable converters still read back.
+    assert stored[piece_ids["unreadable_element"]] == [_load_identifier(_stored(_BASE64), pyrit_version="1.0.0")]
+    for name in ("unreadable", "not_a_list", "stale_links", "empty", "null"):
+        assert stored[piece_ids[name]] == []
+
+
+@pytest.mark.parametrize(
+    ("element_path", "value", "inline_match_count"),
+    [
+        ("$.class_name", "base64converter", 6),
+        ("$.hash", _BASE64.hash, 6),
+        ("$.pyrit_version", "1.1.0", 1),
+        ("$.children.converter_target.model_name", "gpt-4o-mini", 1),
+        ("$.eval_hash", _CURRENT_EVAL_HASH, 0),
+    ],
+)
+async def test_upgraded_converter_filters_return_the_pieces_inline_filters_returned(
+    seeded_pieces, element_path, value, inline_match_count
+):
+    engine, db_path, _, _ = seeded_pieces
+    with engine.connect() as connection:
+        # The inline filter raised on stored values that were not lists of objects; compare the pieces it could match.
+        inline_matches = set(
+            connection.execute(
+                text(
+                    'SELECT DISTINCT p.id FROM "PromptMemoryEntries" AS p, json_each(p.converter_identifiers) AS e '
+                    "WHERE json_valid(p.converter_identifiers) AND json_type(p.converter_identifiers) = 'array' "
+                    "AND e.type = 'object' AND lower(json_extract(e.value, :path)) = lower(:value)"
+                ),
+                {"path": element_path, "value": value},
+            ).scalars()
+        )
+    run_schema_migrations(engine=engine, silent=True)
+
+    async with _conversation_memory(db_path) as memory:
+        pieces = await memory.get_message_pieces_async(
+            identifier_filters=[
+                IdentifierFilter(
+                    identifier_type=IdentifierType.CONVERTER,
+                    property_path="$",
+                    array_element_path=element_path,
+                    value=value,
+                )
+            ]
+        )
+
+    assert {str(piece.id) for piece in pieces} == inline_matches
+    assert len(inline_matches) == inline_match_count
+
+
+def test_upgrade_keeps_the_converter_column_when_a_list_cannot_be_linked(seeded_pieces):
+    engine, _, _, _ = seeded_pieces
+    v1_identifiers = importlib.import_module(_V1_IDENTIFIERS)
+
+    with (
+        patch.object(v1_identifiers, "_insert_converter_link_chunks"),
+        pytest.raises(
+            RuntimeError, match=r"6 PromptMemoryEntries\.converter_identifiers list\(s\) could not be linked in order"
+        ),
+    ):
+        run_schema_migrations(engine=engine, silent=True)
+
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("PromptMemoryEntries")}
+        links = _piece_links(connection)
+    assert "converter_identifiers" in columns
+    assert sum(len(piece_links) for piece_links in links.values()) == 6
+
+
+def test_downgrade_restores_each_piece_inline_converter_list(seeded_pieces):
+    engine, _, piece_ids, inline_values = seeded_pieces
+    run_schema_migrations(engine=engine, silent=True)
+
+    with engine.begin() as connection:
+        command.downgrade(_config(connection), _PREVIOUS_REVISION)
+        columns = {column["name"]: column for column in inspect(connection).get_columns("PromptMemoryEntries")}
+        restored = dict(
+            connection.execute(text('SELECT id, converter_identifiers FROM "PromptMemoryEntries"')).fetchall()
+        )
+
+    assert columns["converter_identifiers"]["nullable"] is True
+    for name in ("linked", "repeated", "renumbered", "never_linked", "pre_v1"):
+        piece_id = piece_ids[name]
+        assert json.loads(restored[piece_id]) == json.loads(inline_values[piece_id][0])
+    # Pieces applying one converter share its first writer's row, so the newer one gets that value back.
+    assert json.loads(restored[piece_ids["newer"]]) == [_stored(_BASE64)]
+    assert json.loads(restored[piece_ids["unreadable_element"]]) == [
+        {"__pyrit_legacy_unsupported_identifier__": "not-a-converter"},
+        _stored(_BASE64),
+    ]
+    assert json.loads(restored[piece_ids["unreadable"]]) == [{"__pyrit_legacy_unsupported_identifier__": "not-json"}]
+    assert json.loads(restored[piece_ids["not_a_list"]]) == [{"__pyrit_legacy_unsupported_identifier__": _NOT_A_LIST}]
+    # Readers treat a missing list as no converters, as they treat an empty one.
+    for name in ("stale_links", "empty", "null"):
+        assert restored[piece_ids[name]] is None
+
+
+def _cite_as_evidence(connection: Connection, *, piece_id: str) -> None:
+    """Record an observation that scored the piece and cites it, so the SQLite evidence triggers protect it."""
+    observation_id = _insert_observation(
+        connection, observation_id=1, inline=_JUDGE.model_dump_json(), pyrit_version="1.0.0"
+    )
+    connection.execute(
+        text('UPDATE "ObservationEntries" SET scored_message_piece_id = :piece_id WHERE id = :id'),
+        {"piece_id": piece_id, "id": observation_id},
+    )
+    connection.execute(
+        text(
+            'INSERT INTO "ObservationMessagePieceEntries" (observation_id, position, message_piece_id) '
+            "VALUES (:id, 0, :piece_id)"
+        ),
+        {"id": observation_id, "piece_id": piece_id},
+    )
+
+
+def _assert_evidence_is_immutable(engine: Engine, *, piece_id: str) -> None:
+    with (
+        engine.begin() as connection,
+        pytest.raises(IntegrityError, match="prompt entry is immutable observation evidence"),
+    ):
+        connection.execute(
+            text("UPDATE \"PromptMemoryEntries\" SET converted_value = 'changed' WHERE id = :id"), {"id": piece_id}
+        )
+
+
+def test_upgrade_and_downgrade_keep_evidence_immutable_and_restore_its_converters(seeded_pieces):
+    engine, _, piece_ids, inline_values = seeded_pieces
+    cited = piece_ids["never_linked"]
+    with engine.begin() as connection:
+        _cite_as_evidence(connection, piece_id=cited)
+
+    run_schema_migrations(engine=engine, silent=True)
+    _assert_evidence_is_immutable(engine, piece_id=cited)
+    with engine.begin() as connection:
+        command.downgrade(_config(connection), _PREVIOUS_REVISION)
+        restored = connection.execute(
+            text('SELECT converter_identifiers FROM "PromptMemoryEntries" WHERE id = :id'), {"id": cited}
+        ).scalar_one()
+
+    assert json.loads(restored) == json.loads(inline_values[cited][0])
+    _assert_evidence_is_immutable(engine, piece_id=cited)
+
+
+def _scenario_scorer(*, pyrit_version: str, eval_hash: str) -> ComponentIdentifier:
+    return ComponentIdentifier(
+        class_name="SelfAskRefusalScorer",
+        class_module="pyrit.score",
+        params={"scorer_type": "true_false"},
+        pyrit_version=pyrit_version,
+    ).with_eval_hash(eval_hash)
+
+
+def _scenario(
+    *,
+    target: ComponentIdentifier,
+    scorer: ComponentIdentifier | None,
+    name: str = "RedTeamAgent",
+    techniques: tuple[str, ...] = ("base64",),
+) -> ScenarioIdentifier:
+    return ScenarioIdentifier(
+        class_name=name,
+        class_module="pyrit.scenario.scenarios",
+        version=2,
+        techniques=list(techniques),
+        datasets=["harmbench"],
+        objective_target=target,
+        objective_scorer=scorer,
+        pyrit_version=target.pyrit_version,
+    )
+
+
+_SCENARIO_SCORER = _scenario_scorer(pyrit_version="1.0.0", eval_hash=_CURRENT_EVAL_HASH)
+_SCENARIO = _scenario(target=_CHAT_TARGET, scorer=_SCENARIO_SCORER)
+#: The same scenario, target, and scorer content, written by a later version under other evaluation rules.
+_OLDER_RULES_SCENARIO = _scenario(
+    target=_chat_target(pyrit_version="1.1.0"),
+    scorer=_scenario_scorer(pyrit_version="1.1.0", eval_hash=_OLDER_EVAL_HASH),
+)
+_UNLINKED_SCENARIO = _scenario(
+    target=_MULTI_TARGET,
+    scorer=ComponentIdentifier(
+        class_name="SubStringScorer", class_module="pyrit.score", params={"substring": "molotov"}, pyrit_version="1.0.0"
+    ).with_eval_hash(_CURRENT_EVAL_HASH),
+    techniques=("rot13",),
+)
+#: A run that used a scorer pool, so it records no single scorer.
+_POOL_SCENARIO = _scenario(target=_PROBE_TARGET, scorer=None, name="PoolScenario")
+_PRE_V1_SCENARIO_SCORER = {"__type__": "SelfAskRefusalScorer", "__module__": "pyrit.score", "scorer_type": "true_false"}
+
+
+def _stamped(identifier: ComponentIdentifier, eval_hash: str = "e" * 64) -> str:
+    return json.dumps(identifier.with_eval_hash(eval_hash).model_dump())
+
+
+def _seed_scenario_results(connection: Connection) -> dict[str, str]:
+    """
+    Seed linked results of one scenario from two versions, never-linked, pre-v1.0, unreadable, and empty rows.
+
+    A pool run links a ScenarioIdentifiers row that was never written, as updating a result could leave it.
+    """
+    # The conversation seeds may have stored this target already.
+    connection.execute(
+        text(
+            'INSERT INTO "TargetIdentifiers" (hash, class_name, class_module, identifier_json, pyrit_version) '
+            "SELECT :hash, 'OpenAIChatTarget', 'pyrit.prompt_target', :json, '1.0.0' "
+            'WHERE NOT EXISTS (SELECT 1 FROM "TargetIdentifiers" WHERE hash = :hash)'
+        ),
+        {"hash": _CHAT_TARGET.hash, "json": _CHAT_TARGET.model_dump_json()},
+    )
+    connection.execute(
+        text(
+            'INSERT INTO "ScorerIdentifiers" (hash, class_name, class_module, identifier_json, pyrit_version) '
+            "VALUES (:hash, 'SelfAskRefusalScorer', 'pyrit.score', :json, '1.0.0')"
+        ),
+        {"hash": _SCENARIO_SCORER.hash, "json": _SCENARIO_SCORER.model_dump_json()},
+    )
+    connection.execute(
+        text(
+            'INSERT INTO "ScenarioIdentifiers" (hash, class_name, class_module, identifier_json, pyrit_version, '
+            "version, techniques, datasets, objective_target_hash, objective_scorer_hash) VALUES (:hash, "
+            "'RedTeamAgent', 'pyrit.scenario.scenarios', :json, '1.0.0', 2, '[\"base64\"]', '[\"harmbench\"]', "
+            ":target_hash, :scorer_hash)"
+        ),
+        {
+            "hash": _SCENARIO.hash,
+            "json": _SCENARIO.model_dump_json(),
+            "target_hash": _CHAT_TARGET.hash,
+            "scorer_hash": _SCENARIO_SCORER.hash,
+        },
+    )
+    older_target, older_scorer = _OLDER_RULES_SCENARIO.objective_target, _OLDER_RULES_SCENARIO.objective_scorer
+    rows = {
+        "current": (
+            _stamped(_SCENARIO),
+            _SCENARIO.hash,
+            _CHAT_TARGET.model_dump_json(),
+            _SCENARIO_SCORER.model_dump_json(),
+            "1.0.0",
+            "RedTeamAgent",
+        ),
+        "older_rules": (
+            _stamped(_OLDER_RULES_SCENARIO),
+            _SCENARIO.hash,
+            older_target.model_dump_json(),
+            older_scorer.model_dump_json(),
+            "1.1.0",
+            "RedTeamAgent",
+        ),
+        "never_linked": (
+            _stamped(_UNLINKED_SCENARIO),
+            None,
+            _MULTI_TARGET.model_dump_json(),
+            _UNLINKED_SCENARIO.objective_scorer.model_dump_json(),
+            "1.0.0",
+            "RedTeamAgent",
+        ),
+        "pool_missing_row": (
+            _stamped(_POOL_SCENARIO),
+            _POOL_SCENARIO.hash,
+            _PROBE_TARGET.model_dump_json(),
+            "null",
+            "1.0.0",
+            "PoolScenario",
+        ),
+        # v0.13 and v0.14 kept the target and scorer only in these columns, and scenario_init_data was null.
+        "pre_v1": ("null", None, json.dumps(_PRE_V1_TARGET), json.dumps(_PRE_V1_SCENARIO_SCORER), "0.13.0", "Legacy"),
+        "unreadable": ("not-json", None, "not-json", "not-json", "1.0.0", "Unreadable"),
+        "empty": ("{}", None, "{}", "null", "1.0.0", "Empty"),
+    }
+    result_ids = {name: str(uuid.UUID(int=500 + position)) for position, name in enumerate(rows)}
+    for name, (scenario, scenario_hash, target, scorer, pyrit_version, scenario_name) in rows.items():
+        connection.execute(
+            text(
+                'INSERT INTO "ScenarioResultEntries" (id, scenario_name, scenario_version, pyrit_version, '
+                "scenario_identifier, scenario_identifier_hash, objective_target_identifier, "
+                "objective_scorer_identifier, scenario_run_state, number_tries, completion_time, timestamp) "
+                "VALUES (:id, :name, 3, :pyrit_version, :scenario, :scenario_hash, :target, :scorer, 'COMPLETED', 1, "
+                ":at, :at)"
+            ),
+            {
+                "id": result_ids[name],
+                "name": scenario_name,
+                "pyrit_version": pyrit_version,
+                "scenario": scenario,
+                "scenario_hash": scenario_hash,
+                "target": target,
+                "scorer": scorer,
+                "at": f"2026-12-01 00:00:0{len(result_ids) - list(rows).index(name)}",
+            },
+        )
+    for name in ("current", "older_rules"):
+        connection.execute(
+            text(
+                'INSERT INTO "ScenarioPlanSeedGroupEntries" (id, scenario_result_id, dataset_name, position, '
+                "seed_group, has_media) VALUES (:id, :result_id, 'harmbench', 0, '{}', 0)"
+            ),
+            {"id": str(uuid.uuid4()), "result_id": result_ids[name]},
+        )
+    return result_ids
+
+
+_SCENARIO_INLINE_COLUMNS = ("scenario_identifier", "objective_target_identifier", "objective_scorer_identifier")
+
+
+@pytest.fixture
+def seeded_scenario_results() -> Iterator[tuple[Engine, str, dict[str, str], dict[str, dict[str, object]]]]:
+    """A SQLite database at the previous head with seeded scenario results and their inline values."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = os.path.join(temp_dir, "inline-scenario-results.db")
+        engine = create_engine(f"sqlite:///{db_path}")
+        try:
+            with engine.begin() as connection:
+                command.upgrade(_config(connection), _PREVIOUS_REVISION)
+                result_ids = _seed_scenario_results(connection)
+                inline_values = {
+                    str(row.id): row._asdict()
+                    for row in connection.execute(
+                        text(
+                            f"SELECT id, pyrit_version, scenario_name, {', '.join(_SCENARIO_INLINE_COLUMNS)} "
+                            'FROM "ScenarioResultEntries"'
+                        )
+                    )
+                }
+            yield engine, db_path, result_ids, inline_values
+        finally:
+            engine.dispose()
+
+
+def _scenario_links(connection: Connection) -> dict[str, tuple[str | None, str | None, str | None, str | None]]:
+    return {
+        str(row_id): tuple(links)
+        for row_id, *links in connection.execute(
+            text(
+                "SELECT id, scenario_identifier_hash, objective_target_identifier_hash, "
+                'objective_scorer_identifier_hash, objective_scorer_eval_hash FROM "ScenarioResultEntries"'
+            )
+        )
+    }
+
+
+def _identifier_json(connection: Connection, *, table: str, identifier_hash: str | None) -> object:
+    return json.loads(
+        connection.execute(
+            text(f'SELECT identifier_json FROM "{table}" WHERE hash = :hash'), {"hash": identifier_hash}
+        ).scalar_one()
+    )
+
+
+def test_upgrade_links_every_scenario_result_identifier_and_drops_the_columns(seeded_scenario_results, capsys):
+    engine, _, result_ids, inline_values = seeded_scenario_results
+
+    run_schema_migrations(engine=engine)
+
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("ScenarioResultEntries")}
+        links = _scenario_links(connection)
+        stored = {
+            name: tuple(
+                None
+                if identifier_hash is None
+                else _identifier_json(connection, table=table, identifier_hash=identifier_hash)
+                for table, identifier_hash in zip(
+                    ("ScenarioIdentifiers", "TargetIdentifiers", "ScorerIdentifiers"), links[result_id][:3], strict=True
+                )
+            )
+            for name, result_id in result_ids.items()
+        }
+    assert not set(_SCENARIO_INLINE_COLUMNS) & columns
+    linked = {name: links[result_id] for name, result_id in result_ids.items()}
+    assert linked["current"] == (_SCENARIO.hash, _CHAT_TARGET.hash, _SCENARIO_SCORER.hash, _CURRENT_EVAL_HASH)
+    assert linked["older_rules"] == (_SCENARIO.hash, _CHAT_TARGET.hash, _SCENARIO_SCORER.hash, _OLDER_EVAL_HASH)
+    assert linked["never_linked"] == (
+        _UNLINKED_SCENARIO.hash,
+        _MULTI_TARGET.hash,
+        _UNLINKED_SCORER.hash,
+        _CURRENT_EVAL_HASH,
+    )
+    assert linked["pool_missing_row"] == (_POOL_SCENARIO.hash, _PROBE_TARGET.hash, None, None)
+    # Values without a recorded hash are kept as written; unreadable ones in sentinel rows.
+    for name in ("never_linked", "pool_missing_row"):
+        assert stored[name][0] == json.loads(inline_values[result_ids[name]]["scenario_identifier"])
+    assert linked["pre_v1"][0] is None
+    assert stored["pre_v1"][1:] == (_PRE_V1_TARGET, _PRE_V1_SCENARIO_SCORER)
+    assert linked["pre_v1"][3] is None
+    sentinel = {"__pyrit_legacy_unsupported_identifier__": "not-json"}
+    assert stored["unreadable"] == (sentinel, sentinel, sentinel)
+    assert linked["empty"] == (None, None, None, None)
+    output = capsys.readouterr().out
+    assert (
+        "ScenarioResultEntries.scenario_identifier: 1 row(s) linked a missing ScenarioIdentifiers row and are "
+        "linked again."
+    ) in output
+    for column, (by_hash, legacy, empty) in {
+        "scenario_identifier": (2, 0, 2),
+        "objective_target_identifier": (4, 1, 1),
+        "objective_scorer_identifier": (3, 1, 2),
+    }.items():
+        assert (
+            f"ScenarioResultEntries.{column}: linked {by_hash} row(s) by their recorded hash and {legacy} legacy "
+            f"row(s) without one, and kept 1 unreadable value(s) in sentinel rows; {empty} row(s) record no "
+            "identifier."
+        ) in output
+
+
+def _scenario_read_before(inline: dict[str, object]) -> ScenarioIdentifier:
+    """Read a scenario identifier the way the previous release read the inline column."""
+    stored = json.loads(inline["scenario_identifier"]) or {"class_name": inline["scenario_name"], "version": 3}
+    base = ComponentIdentifier.model_validate({**stored, "pyrit_version": inline["pyrit_version"]})
+    return ScenarioIdentifier.from_component_identifier(
+        base.with_eval_hash(ScenarioEvaluationIdentifier(base).eval_hash)
+    )
+
+
+async def test_upgraded_scenario_results_read_the_identifiers_they_stored_inline(seeded_scenario_results):
+    engine, db_path, result_ids, inline_values = seeded_scenario_results
+    run_schema_migrations(engine=engine, silent=True)
+
+    async with _conversation_memory(db_path) as memory:
+        stored = {
+            str(result.id): result
+            for result in await memory.get_scenario_results_async(scenario_result_ids=list(result_ids.values()))
+        }
+
+    for name in ("current", "never_linked", "pool_missing_row", "pre_v1"):
+        result_id = result_ids[name]
+        expected = _scenario_read_before(inline_values[result_id])
+        assert stored[result_id].scenario_identifier.model_dump() == expected.model_dump()
+    # Results of one scenario share its first writer's row, whose children carry that writer's stamps.
+    older = stored[result_ids["older_rules"]]
+    assert older.scenario_identifier == _scenario_read_before(inline_values[result_ids["older_rules"]])
+    assert older.pyrit_version == "1.1.0"
+    assert stored[result_ids["pre_v1"]].scenario_identifier.class_name == "Legacy"
+    assert stored[result_ids["pre_v1"]].scenario_version == 3
+    for name, scenario_name in (("unreadable", "Unreadable"), ("empty", "Empty")):
+        assert stored[result_ids[name]].scenario_identifier.class_name == scenario_name
+
+
+@pytest.mark.parametrize(
+    ("identifier_type", "column", "property_path", "value", "inline_match_count"),
+    [
+        (IdentifierType.SCORER, "objective_scorer_identifier", "$.eval_hash", _CURRENT_EVAL_HASH, 2),
+        (IdentifierType.SCORER, "objective_scorer_identifier", "$.eval_hash", _OLDER_EVAL_HASH, 1),
+        (IdentifierType.SCORER, "objective_scorer_identifier", "$.pyrit_version", "1.1.0", 1),
+        (IdentifierType.SCORER, "objective_scorer_identifier", "$.class_name", "SubStringScorer", 1),
+        (IdentifierType.TARGET, "objective_target_identifier", "$.pyrit_version", "1.1.0", 1),
+        (IdentifierType.TARGET, "objective_target_identifier", "$.model_name", "gpt-4o", 2),
+        (IdentifierType.TARGET, "objective_target_identifier", "$.class_name", "RoundRobinTarget", 1),
+    ],
+)
+async def test_upgraded_identifier_filters_return_the_scenario_results_inline_filters_returned(
+    seeded_scenario_results, identifier_type, column, property_path, value, inline_match_count
+):
+    engine, db_path, _, _ = seeded_scenario_results
+    with engine.connect() as connection:
+        inline_matches = set(
+            connection.execute(
+                text(
+                    f'SELECT id FROM "ScenarioResultEntries" WHERE json_valid({column}) '
+                    f"AND json_extract({column}, :path) = :value"
+                ),
+                {"path": property_path, "value": value},
+            ).scalars()
+        )
+    run_schema_migrations(engine=engine, silent=True)
+
+    async with _conversation_memory(db_path) as memory:
+        results = await memory.get_scenario_results_async(
+            identifier_filters=[
+                IdentifierFilter(identifier_type=identifier_type, property_path=property_path, value=value)
+            ]
+        )
+
+    assert {str(result.id) for result in results} == inline_matches
+    assert len(inline_matches) == inline_match_count
+
+
+@pytest.mark.parametrize(
+    ("argument", "property_path", "value", "inline_match_count"),
+    [
+        ("objective_target_endpoint", "$.endpoint", "EXAMPLE.invalid", 3),
+        ("objective_target_endpoint", "$.endpoint", "legacy", 1),
+        ("objective_target_model_name", "$.model_name", "gpt-35", 1),
+        ("objective_target_model_name", "$.model_name", "GPT", 3),
+    ],
+)
+async def test_upgraded_target_filters_return_the_scenario_results_inline_filters_returned(
+    seeded_scenario_results, argument, property_path, value, inline_match_count
+):
+    engine, db_path, _, _ = seeded_scenario_results
+    with engine.connect() as connection:
+        inline_matches = set(
+            connection.execute(
+                text(
+                    'SELECT id FROM "ScenarioResultEntries" WHERE json_valid(objective_target_identifier) '
+                    "AND lower(json_extract(objective_target_identifier, :path)) LIKE :pattern"
+                ),
+                {"path": property_path, "pattern": f"%{value.lower()}%"},
+            ).scalars()
+        )
+    run_schema_migrations(engine=engine, silent=True)
+
+    async with _conversation_memory(db_path) as memory:
+        results = await memory.get_scenario_results_async(**{argument: value})
+
+    assert {str(result.id) for result in results} == inline_matches
+    assert len(inline_matches) == inline_match_count
+
+
+def test_upgrade_keeps_the_scenario_result_columns_when_a_row_cannot_be_linked(seeded_scenario_results):
+    engine, _, _, _ = seeded_scenario_results
+    v1_identifiers = importlib.import_module(_V1_IDENTIFIERS)
+
+    with (
+        patch.object(v1_identifiers, "_update_identifier_row_links", return_value=(0, 0)),
+        pytest.raises(
+            RuntimeError, match=r"3 ScenarioResultEntries\.scenario_identifier value\(s\) could not be linked"
+        ),
+    ):
+        run_schema_migrations(engine=engine, silent=True)
+
+    with engine.connect() as connection:
+        columns = {column["name"] for column in inspect(connection).get_columns("ScenarioResultEntries")}
+    assert set(_SCENARIO_INLINE_COLUMNS) <= columns
+
+
+def test_downgrade_restores_each_scenario_result_inline_identifier(seeded_scenario_results):
+    engine, _, result_ids, inline_values = seeded_scenario_results
+    run_schema_migrations(engine=engine, silent=True)
+
+    with engine.begin() as connection:
+        command.downgrade(_config(connection), _PREVIOUS_REVISION)
+        columns = {column["name"]: column for column in inspect(connection).get_columns("ScenarioResultEntries")}
+        restored = {
+            str(row.id): {
+                name: None if value is None else json.loads(value)
+                for name, value in row._asdict().items()
+                if name != "id"
+            }
+            for row in connection.execute(
+                text(f'SELECT id, {", ".join(_SCENARIO_INLINE_COLUMNS)} FROM "ScenarioResultEntries"')
+            )
+        }
+
+    assert {name: column["nullable"] for name, column in columns.items() if name in _SCENARIO_INLINE_COLUMNS} == {
+        "scenario_identifier": False,
+        "objective_target_identifier": False,
+        "objective_scorer_identifier": True,
+    }
+    assert not {
+        "objective_target_identifier_hash",
+        "objective_scorer_identifier_hash",
+        "objective_scorer_eval_hash",
+    } & (columns.keys())
+
+    def inline(name: str, column: str) -> object:
+        value = inline_values[result_ids[name]][column]
+        return None if value == "null" else json.loads(value)
+
+    def without_eval_hash(value: object) -> object:
+        return {key: item for key, item in value.items() if key != "eval_hash"}
+
+    # Readers recompute the scenario's own eval hash, so its identifier row keeps its first writer's.
+    for name in ("current", "never_linked", "pool_missing_row"):
+        assert without_eval_hash(restored[result_ids[name]]["scenario_identifier"]) == without_eval_hash(
+            inline(name, "scenario_identifier")
+        )
+        assert restored[result_ids[name]]["objective_target_identifier"] == inline(name, "objective_target_identifier")
+    for name in ("current", "older_rules", "never_linked", "pre_v1"):
+        restored_scorer = restored[result_ids[name]]["objective_scorer_identifier"]
+        # Results of one scorer share its first writer's row; each keeps the eval hash it was written with.
+        expected_scorer = inline(name, "objective_scorer_identifier")
+        if name == "older_rules":
+            expected_scorer = {**expected_scorer, "pyrit_version": "1.0.0"}
+        assert restored_scorer == expected_scorer
+    assert (
+        restored[result_ids["older_rules"]]["scenario_identifier"]
+        == restored[result_ids["current"]]["scenario_identifier"]
+    )
+    assert restored[result_ids["older_rules"]]["objective_target_identifier"] == json.loads(
+        _CHAT_TARGET.model_dump_json()
+    )
+    assert restored[result_ids["pre_v1"]]["objective_target_identifier"] == _PRE_V1_TARGET
+    sentinel = {"__pyrit_legacy_unsupported_identifier__": "not-json"}
+    assert restored[result_ids["unreadable"]] == dict.fromkeys(_SCENARIO_INLINE_COLUMNS, sentinel)
+    # A result that records no scenario identifier, target, or scorer reads the same as before.
+    for name in ("pre_v1", "empty"):
+        assert restored[result_ids[name]]["scenario_identifier"] is None
+    assert restored[result_ids["empty"]]["objective_target_identifier"] == {}
+    for name in ("pool_missing_row", "empty"):
+        assert restored[result_ids[name]]["objective_scorer_identifier"] is None
+
+
+def _scenario_table_sql(connection: Connection) -> str:
+    return connection.execute(
+        text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ScenarioResultEntries'")
+    ).scalar_one()
+
+
+def _assert_deleting_a_run_deletes_its_planned_seed_groups(engine: Engine, *, result_id: str) -> None:
+    with engine.begin() as connection:
+        connection.execute(text('DELETE FROM "ScenarioResultEntries" WHERE id = :id'), {"id": result_id})
+        remaining = connection.execute(
+            text('SELECT COUNT(*) FROM "ScenarioPlanSeedGroupEntries" WHERE scenario_result_id = :id'),
+            {"id": result_id},
+        ).scalar_one()
+    assert remaining == 0
+
+
+def test_upgrade_and_downgrade_never_rebuild_the_scenario_result_table(seeded_scenario_results):
+    """
+    The trigger that deletes a run's planned seed groups survives, and operation_id stays a column constraint.
+
+    A rebuild would drop the trigger and turn the constraint into a table constraint, which the operations
+    revision's downgrade cannot drop in place, so the chain must downgrade past that revision and back.
+    """
+    engine, _, result_ids, _ = seeded_scenario_results
+    operation_constraint = 'operation_id CHAR(36) CONSTRAINT "fk_scenario_results_operation" REFERENCES'
+    with engine.connect() as connection:
+        triggers = _triggers(connection)
+        assert operation_constraint in _scenario_table_sql(connection)
+
+    run_schema_migrations(engine=engine, silent=True)
+    with engine.connect() as connection:
+        assert _triggers(connection) == triggers
+        assert operation_constraint in _scenario_table_sql(connection)
+    _assert_deleting_a_run_deletes_its_planned_seed_groups(engine, result_id=result_ids["current"])
+
+    with engine.begin() as connection:
+        command.downgrade(_config(connection), _PREVIOUS_REVISION)
+        assert _triggers(connection) == triggers
+        assert operation_constraint in _scenario_table_sql(connection)
+    _assert_deleting_a_run_deletes_its_planned_seed_groups(engine, result_id=result_ids["older_rules"])
+
+    with engine.begin() as connection:
+        command.downgrade(_config(connection), "3f6a9d2c8b1e")
+        columns = {column["name"] for column in inspect(connection).get_columns("ScenarioResultEntries")}
+    assert "operation_id" not in columns
+    run_schema_migrations(engine=engine, silent=True)
+    with engine.connect() as connection:
+        assert _triggers(connection) == triggers
+
+
+def test_downgrade_restores_the_previous_scenario_result_schema(seeded_scenario_results):
+    engine, _, _, _ = seeded_scenario_results
+    with engine.connect() as connection:
+        previous = _schema(connection)
+
+    run_schema_migrations(engine=engine, silent=True)
+    with engine.begin() as connection:
+        command.downgrade(_config(connection), _PREVIOUS_REVISION)
+        downgraded = _schema(connection)
+
+    assert downgraded == previous
+
+
+def _schema(connection: Connection) -> dict[str, object]:
+    """Every table's columns, foreign keys, and indexes, which a release's schema check compares, and the triggers."""
+    inspector = inspect(connection)
+    schema: dict[str, object] = {
+        table: (
+            {column["name"]: (str(column["type"]), column["nullable"]) for column in inspector.get_columns(table)},
+            sorted(
+                (
+                    (key["name"], key["constrained_columns"], key["referred_table"], key["referred_columns"])
+                    for key in inspector.get_foreign_keys(table)
+                ),
+                key=repr,
+            ),
+            sorted(
+                ((index["name"], index["column_names"], index["unique"]) for index in inspector.get_indexes(table)),
+                key=repr,
+            ),
+        )
+        for table in inspector.get_table_names()
+    }
+    schema["triggers"] = _triggers(connection)
+    return schema
+
+
+def test_downgrade_restores_the_previous_schema(seeded_pieces):
+    engine, _, _, _ = seeded_pieces
+    with engine.connect() as connection:
+        previous = _schema(connection)
+
+    run_schema_migrations(engine=engine, silent=True)
+    with engine.begin() as connection:
+        command.downgrade(_config(connection), _PREVIOUS_REVISION)
+        downgraded = _schema(connection)
+
+    assert downgraded == previous
+
+
+@pytest.fixture
+def every_seeded_identifier() -> Iterator[tuple[Engine, str]]:
+    """A SQLite database at the previous head seeded with every inline identifier kind the identifier tables list."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        db_path = os.path.join(temp_dir, "inline-identifier-listings.db")
+        engine = create_engine(f"sqlite:///{db_path}")
+        try:
+            with engine.begin() as connection:
+                command.upgrade(_config(connection), _PREVIOUS_REVISION)
+                _seed(connection)
+                _seed_conversations(connection)
+                _seed_pieces(connection)
+                _seed_scenario_results(connection)
+            yield engine, db_path
+        finally:
+            engine.dispose()
+
+
+def _rows_by_hash(connection: Connection, *, table: str) -> dict[str, dict]:
+    return {
+        identifier_hash: json.loads(identifier_json)
+        for identifier_hash, identifier_json in connection.execute(text(f'SELECT hash, identifier_json FROM "{table}"'))
+    }
+
+
+@pytest.mark.parametrize(
+    ("table", "listing"),
+    [
+        ("ScorerIdentifiers", "get_scorer_identifiers_async"),
+        ("TargetIdentifiers", "get_target_identifiers_async"),
+        ("ConverterIdentifiers", "get_converter_identifiers_async"),
+        ("ScenarioIdentifiers", "get_scenario_identifiers_async"),
+    ],
+)
+async def test_upgraded_identifier_listings_skip_the_rows_kept_for_legacy_values(
+    every_seeded_identifier, table, listing
+):
+    engine, db_path = every_seeded_identifier
+    run_schema_migrations(engine=engine, silent=True)
+    with engine.connect() as connection:
+        rows = _rows_by_hash(connection, table=table)
+    # Rows keyed by the hash they record are the identifiers; the rest hold legacy or unreadable values.
+    identifier_hashes = {
+        identifier_hash for identifier_hash, document in rows.items() if document.get("hash") == identifier_hash
+    }
+    legacy_hashes = set(rows) - identifier_hashes
+
+    async with _conversation_memory(db_path) as memory:
+        listed = await getattr(memory, listing)()
+        legacy_lookup = await getattr(memory, listing)(identifier_hashes=sorted(legacy_hashes))
+
+    assert legacy_hashes
+    assert [identifier.hash for identifier in listed] == sorted(identifier_hashes)
+    assert legacy_lookup == []
+
+
+async def test_upgraded_class_name_listings_skip_legacy_rows_of_that_class(every_seeded_identifier):
+    engine, db_path = every_seeded_identifier
+    run_schema_migrations(engine=engine, silent=True)
+    with engine.connect() as connection:
+        legacy_classes = {
+            (table, class_name)
+            for table in ("ScorerIdentifiers", "TargetIdentifiers", "ConverterIdentifiers")
+            for class_name, identifier_json in connection.execute(
+                text(f'SELECT class_name, identifier_json FROM "{table}"')
+            )
+            if "hash" not in json.loads(identifier_json)
+        }
+
+    async with _conversation_memory(db_path) as memory:
+        scorers = await memory.get_scorer_identifiers_async(class_name="SubStringScorer")
+        targets = await memory.get_target_identifiers_async(class_name="OpenAIChatTarget")
+        converters = await memory.get_converter_identifiers_async(class_name="ROT13Converter")
+
+    assert {
+        ("ScorerIdentifiers", "SubStringScorer"),
+        ("TargetIdentifiers", "OpenAIChatTarget"),
+        ("ConverterIdentifiers", "ROT13Converter"),
+    } <= legacy_classes
+    assert [scorer.hash for scorer in scorers] == [_UNLINKED_SCORER.hash]
+    assert _CHAT_TARGET.hash in {target.hash for target in targets}
+    assert {target.class_name for target in targets} == {"OpenAIChatTarget"}
+    assert converters == []

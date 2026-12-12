@@ -2455,7 +2455,10 @@ def test_identifier_migration_downgrade_drops_link_constraints_and_columns():
 def test_identifier_migrations_do_not_import_domain_models():
     """Frozen identifier migrations operate on retained JSON rather than current domain models."""
     versions_dir = Path(__file__).resolve().parents[3] / "pyrit" / "memory" / "alembic" / "versions"
-    revision_names = ("e5f7a9c1b3d2_add_identifiers_tables.py",)
+    revision_names = (
+        "e5f7a9c1b3d2_add_identifiers_tables.py",
+        "b8e2d4f6a0c3_store_identifiers_only_in_identifier_tables.py",
+    )
 
     for revision_name in revision_names:
         source = (versions_dir / revision_name).read_text(encoding="utf-8")

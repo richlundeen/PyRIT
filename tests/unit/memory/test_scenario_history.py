@@ -22,7 +22,7 @@ from pyrit.memory import MemoryInterface, ScenarioHistoryKeysetCursor, ScenarioH
 from pyrit.memory._scenario_history import _ScenarioHistoryQueries
 from pyrit.memory.memory_models import ScenarioResultEntry
 from pyrit.models import ScenarioRunState
-from unit.mocks import get_mock_target_identifier, make_scenario_result
+from unit.mocks import get_mock_scorer_identifier, get_mock_target_identifier, make_scenario_result
 
 
 def _make_history_scenario(
@@ -241,8 +241,10 @@ async def test_get_page_empty_result_async(sqlite_instance: MemoryInterface) -> 
     assert await _get_page_async(component, cursor=cursor) == ([], False)
 
 
-async def test_get_page_null_json_columns_default_to_empty_dict_async(sqlite_instance: MemoryInterface) -> None:
-    """NULL scenario_identifier, objective_target_identifier, and labels columns map to {} on the record."""
+async def test_get_page_unlinked_identifiers_and_null_labels_default_to_empty_async(
+    sqlite_instance: MemoryInterface,
+) -> None:
+    """A run that links no identifiers and has NULL labels maps to {} (and no scorer) on the record."""
     row_id = str(uuid.uuid4())
     await sqlite_instance.add_scenario_results_to_memory_async(
         scenario_results=[_make_history_scenario(result_id=row_id, timestamp=datetime.now(UTC), name="NullJson")]
@@ -251,14 +253,42 @@ async def test_get_page_null_json_columns_default_to_empty_dict_async(sqlite_ins
         await session.execute(
             update(ScenarioResultEntry)
             .where(ScenarioResultEntry.id == uuid.UUID(row_id))
-            .values(scenario_identifier=None, objective_target_identifier=None, labels=None)
+            .values(
+                scenario_identifier_hash=None,
+                objective_target_identifier_hash=None,
+                objective_scorer_identifier_hash=None,
+                labels=None,
+            )
         )
         await session.commit()
 
     (record,), _ = await _get_page_async(_ScenarioHistoryQueries(memory=sqlite_instance))
     assert record.scenario_identifier == {}
     assert record.objective_target_identifier == {}
+    assert record.objective_scorer_identifier is None
     assert record.labels == {}
+
+
+async def test_get_page_reads_each_run_identifiers_from_the_identifier_tables_async(
+    sqlite_instance: MemoryInterface,
+) -> None:
+    """The record carries the linked scenario, target, and scorer identifier rows."""
+    now = datetime.now(UTC)
+    scenario = make_scenario_result(
+        id=str(uuid.uuid4()),
+        scenario_name="Linked",
+        creation_time=now,
+        completion_time=now,
+        attack_results={},
+        objective_target_identifier=get_mock_target_identifier(),
+        objective_scorer_identifier=get_mock_scorer_identifier(),
+    )
+    await sqlite_instance.add_scenario_results_to_memory_async(scenario_results=[scenario])
+
+    (record,), _ = await _get_page_async(_ScenarioHistoryQueries(memory=sqlite_instance))
+    assert record.scenario_identifier == scenario.scenario_identifier.model_dump()
+    assert record.objective_target_identifier == scenario.objective_target_identifier.model_dump()
+    assert record.objective_scorer_identifier == scenario.objective_scorer_identifier.model_dump()
 
 
 async def test_get_page_single_query_execution_async(sqlite_instance: MemoryInterface) -> None:

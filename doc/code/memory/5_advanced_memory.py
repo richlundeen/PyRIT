@@ -136,7 +136,7 @@ for result in results:
 # | `value` | The value to match. |
 # | `value_pattern` | A full case-insensitive LIKE pattern instead of `value`. |
 # | `partial_match` | If `True`, `value` is a case-insensitive literal substring. |
-# | `array_element_path` | For array columns (e.g. converter_identifiers), the JSON path within each element. |
+# | `array_element_path` | For lists of identifiers, such as a piece's converters, the JSON path within each element. |
 #
 # The examples below query against data already in memory from Part 1.
 
@@ -207,10 +207,10 @@ for piece in openai_pieces:
     print(f"  [{piece.api_role}] {piece.original_value[:80]}")
 
 # %% [markdown]
-# ### Filter by converter (array column)
+# ### Filter by converter
 #
-# Converter identifiers are stored as a JSON **array** (since a prompt can pass through multiple converters).
-# Use `array_element_path` to match if *any* converter in the list satisfies the condition.
+# A prompt can pass through several converters, so a converter filter sets `property_path` to `$` and uses
+# `array_element_path` to match if *any* converter in the list satisfies the condition.
 
 # %%
 # Find all message pieces that were processed by a Base64Converter

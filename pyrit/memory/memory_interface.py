@@ -39,6 +39,7 @@ from sqlalchemy import (
     not_,
     null,
     or_,
+    outerjoin,
     select,
     union_all,
     update,
@@ -48,7 +49,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.engine.base import Engine
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
-from sqlalchemy.orm import aliased, joinedload
+from sqlalchemy.orm import aliased, joinedload, lazyload
 from sqlalchemy.orm.attributes import InstrumentedAttribute, flag_modified
 from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.orm.session import Session
@@ -91,6 +92,7 @@ from pyrit.memory.analytics_sql import (
     JsonArrayJoin,
     JsonArrayValue,
     JsonContainer,
+    UnicodeLower,
     UuidHex,
     text_match,
     validate_text_search,
@@ -117,6 +119,7 @@ from pyrit.memory.memory_models import (
     FindingEvidenceEntry,
     ObservationEntry,
     ObservationMessagePieceEntry,
+    ObservationSourceIdentifierEntry,
     OperationEntry,
     PromptConverterIdentifierEntry,
     PromptGenerationEntry,
@@ -172,6 +175,7 @@ from pyrit.models import (
     MessagePiece,
     MessageScorable,
     Observation,
+    ObservationSourceIdentifier,
     Operation,
     OperationUsage,
     PromptDataType,
@@ -187,6 +191,7 @@ from pyrit.models import (
     ScenarioResult,
     ScenarioRunState,
     Score,
+    ScorerEvaluationIdentifier,
     ScorerIdentifier,
     ScoreStatus,
     Seed,
@@ -2269,6 +2274,82 @@ class MemoryInterface(abc.ABC):
             )
         return conditions
 
+    def _build_linked_identifier_conditions(
+        self,
+        *,
+        identifier_filters: Sequence[IdentifierFilter],
+        identifier_type: IdentifierType,
+        hash_column: InstrumentedAttribute[Any],
+        identifier_entry: type[ComponentIdentifierEntry[Any]],
+        per_row_columns: Mapping[str, InstrumentedAttribute[Any]],
+        caller: str,
+    ) -> list[Any]:
+        """
+        Build conditions that match identifier properties through a row's link to its identifier table.
+
+        Rows that share an identifier link one content-addressed identifier row, so most filters
+        select the matching identifier rows. That row keeps only its first writer's stamps, so a
+        stamp each row records itself, such as the PyRIT version that wrote it, matches the row's
+        own column instead, among rows that link an identifier.
+
+        Args:
+            identifier_filters (Sequence[IdentifierFilter]): The filters to apply.
+            identifier_type (IdentifierType): The identifier type the rows link.
+            hash_column (InstrumentedAttribute[Any]): The row's link to ``identifier_entry``.
+            identifier_entry (type[ComponentIdentifierEntry[Any]]): The identifier table.
+            per_row_columns (Mapping[str, InstrumentedAttribute[Any]]): Row columns holding per-row
+                stamps, keyed by the property path they answer.
+            caller (str): Name of the calling method, used in error messages.
+
+        Returns:
+            list[Any]: SQLAlchemy conditions for the row query.
+        """
+        conditions: list[Any] = []
+        shared_filters: list[IdentifierFilter] = []
+        for identifier_filter in identifier_filters:
+            column = per_row_columns.get(identifier_filter.property_path)
+            if identifier_filter.identifier_type == identifier_type and column is not None:
+                conditions.append(
+                    and_(
+                        hash_column.is_not(None),
+                        self._get_condition_scalar_match(column=column, identifier_filter=identifier_filter),
+                    )
+                )
+            else:
+                shared_filters.append(identifier_filter)
+        if shared_filters:
+            identifier_conditions = self._build_identifier_filter_conditions(
+                identifier_filters=shared_filters,
+                identifier_column_map={identifier_type: identifier_entry.identifier_json},
+                caller=caller,
+            )
+            conditions.append(hash_column.in_(select(identifier_entry.hash).where(and_(*identifier_conditions))))
+        return conditions
+
+    @staticmethod
+    def _get_condition_scalar_match(*, column: Any, identifier_filter: IdentifierFilter) -> Any:
+        """
+        Match a text column the way an identifier filter matches a JSON property.
+
+        Args:
+            column (Any): The text column holding the property's value.
+            identifier_filter (IdentifierFilter): The filter to apply.
+
+        Returns:
+            Any: A SQLAlchemy condition.
+
+        Raises:
+            ValueError: If the filter treats the property as an array.
+        """
+        if identifier_filter.array_element_path:
+            raise ValueError(f"{identifier_filter.property_path} is not an array; remove array_element_path.")
+        if identifier_filter.partial_match or identifier_filter.value_pattern is not None:
+            return text_match(column=column, value=identifier_filter.value, pattern=identifier_filter.value_pattern)
+        value = cast("str", identifier_filter.value)
+        if identifier_filter.case_sensitive:
+            return column == value
+        return UnicodeLower(column) == value.lower()
+
     def _get_condition_json_match(
         self,
         *,
@@ -2581,16 +2662,11 @@ class MemoryInterface(abc.ABC):
             if latest_timestamp is not None and entry.timestamp <= latest_timestamp:
                 entry.timestamp = latest_timestamp + timedelta(microseconds=1)
             latest_timestamp_by_message[message_key] = entry.timestamp
-        for piece, entry in zip(pieces, entries, strict=True):
-            for position, identifier in enumerate(piece.converter_identifiers):
-                converter_identifier = ConverterIdentifier.from_component_identifier(identifier)
-                self._persist_identifier(session=session, identifier=converter_identifier)
-                entry.converter_identifier_links.append(
-                    PromptConverterIdentifierEntry(
-                        position=position,
-                        converter_identifier_hash=converter_identifier.hash,
-                    )
-                )
+        converters = {converter.hash: converter for piece in pieces for converter in piece.converter_identifiers}
+        for converter in converters.values():
+            self._persist_identifier(
+                session=session, identifier=ConverterIdentifier.from_component_identifier(converter)
+            )
         session.add_all(entries)
 
     @staticmethod
@@ -2658,7 +2734,12 @@ class MemoryInterface(abc.ABC):
         if not conversation.conversation_id:
             raise ValueError("Cannot register a conversation without a conversation_id.")
         entry = ConversationEntry(conversation=conversation)
-        existing = session.get(ConversationEntry, conversation.conversation_id)
+        # Every turn registers its conversation again, so the stored target loads only when its link differs.
+        existing = session.get(
+            ConversationEntry,
+            conversation.conversation_id,
+            options=[lazyload(ConversationEntry.target_identifier_entry)],
+        )
         if existing is None:
             if conversation.target_identifier is not None:
                 self._persist_target_identifier(
@@ -2667,16 +2748,18 @@ class MemoryInterface(abc.ABC):
                 )
             session.add(entry)
             return
-        if (
-            entry.target_identifier is not None
-            and existing.target_identifier is not None
-            and ComponentIdentifier.model_validate(existing.target_identifier) != conversation.target_identifier
+        if conversation.target_identifier is not None and existing.target_identifier_hash not in (
+            None,
+            conversation.target_identifier.hash,
         ):
-            raise ValueError(
-                f"Conversation {conversation.conversation_id} is already registered with a different "
-                f"target ({existing.target_identifier!r}); a conversation is held with exactly one "
-                f"target and cannot be re-registered with {entry.target_identifier!r}."
-            )
+            # A row linked under another hash can still hold an equal identifier, so compare the loaded one.
+            existing_target = existing.get_target_identifier()
+            if existing_target is not None and existing_target != conversation.target_identifier:
+                raise ValueError(
+                    f"Conversation {conversation.conversation_id} is already registered with a different "
+                    f"target ({existing_target.model_dump()!r}); a conversation is held with exactly one "
+                    f"target and cannot be re-registered with {conversation.target_identifier.model_dump()!r}."
+                )
         if entry.attack_result_id is None or existing.attack_result_id == entry.attack_result_id:
             return
         session.execute(
@@ -2835,6 +2918,8 @@ class MemoryInterface(abc.ABC):
             return ScorerIdentifierEntry
         if isinstance(identifier, ScenarioIdentifier):
             return ScenarioIdentifierEntry
+        if isinstance(identifier, ObservationSourceIdentifier):
+            return ObservationSourceIdentifierEntry
         raise TypeError(f"Identifier type {type(identifier).__name__} does not have a persistence entry.")
 
     @staticmethod
@@ -2894,6 +2979,12 @@ class MemoryInterface(abc.ABC):
                 continue
             if entry.identifier_json is None:
                 raise ValueError(f"Identifier row {entry.hash} in {entry_type.__tablename__} has no identifier JSON.")
+            # The b8e2d4f6a0c3 upgrade keeps values that record no usable hash (identifiers written before
+            # PyRIT recorded one, and unreadable values) in rows of their own, so the results citing them
+            # stay linked. They were never listed, and no identifier reads back under their row hash.
+            recorded_hash = entry.identifier_json.get("hash")
+            if not isinstance(recorded_hash, str) or len(recorded_hash) != 64:
+                continue
             identifier = identifier_type.model_validate(entry.identifier_json)
             if identifier.hash != entry.hash:
                 raise ValueError(
@@ -3495,7 +3586,7 @@ class MemoryInterface(abc.ABC):
             raise NotImplementedError("Implement _get_sync_session or the legacy get_session method.")
         return self.get_session()
 
-    def _update_entry(self, entry: Base) -> None:
+    def _update_entry(self, entry: Base, *, identifier: ComponentIdentifier | None = None) -> None:
         """
         Update an existing entry in the Table using merge.
 
@@ -3505,6 +3596,7 @@ class MemoryInterface(abc.ABC):
 
         Args:
             entry: An instance of a SQLAlchemy model to be updated in the Table.
+            identifier: An identifier the entry links, stored with its graph in the same transaction.
 
         Raises:
             SQLAlchemyError: If there's an error during the database operation.
@@ -3515,6 +3607,8 @@ class MemoryInterface(abc.ABC):
                 if isinstance(entry, (AttackResultEntry, ScenarioResultEntry)):
                     existing = session.get(type(entry), entry.id)
                     self._validate_activity_operation(session=session, entry=entry, existing=existing)
+                if identifier is not None:
+                    self._persist_identifier(session=session, identifier=identifier)
                 session.merge(entry)
                 if existing is None:
                     self._recheck_activity_operations(session=session, entries=[entry])
@@ -4154,12 +4248,23 @@ class MemoryInterface(abc.ABC):
             for score in scores
             for position, observation_id in enumerate(score.observation_ids)
         ]
-        for entry in entries:
-            if entry.scorer_class_identifier:
-                self._persist_scorer_identifier(
-                    session=session,
-                    scorer_identifier=ScorerIdentifier.model_validate(entry.scorer_class_identifier),
-                )
+        scorers = {
+            score.scorer_class_identifier.hash: score.scorer_class_identifier
+            for score in scores
+            if score.scorer_class_identifier
+        }
+        for scorer in scorers.values():
+            self._persist_scorer_identifier(
+                session=session,
+                scorer_identifier=ScorerIdentifier.from_component_identifier(
+                    scorer.with_eval_hash(ScorerEvaluationIdentifier(scorer).eval_hash)
+                ),
+            )
+        sources = {observation.source_identifier.hash: observation.source_identifier for observation in observations}
+        for source in sources.values():
+            self._persist_identifier(
+                session=session, identifier=ObservationSourceIdentifier.from_component_identifier(source)
+            )
         session.add_all(observation_entries)
         session.add_all(observation_message_links)
         session.add_all(entries)
@@ -4424,9 +4529,15 @@ class MemoryInterface(abc.ABC):
             conditions.append(ScoreEntry.timestamp <= sent_before)
         if identifier_filters:
             conditions.extend(
-                self._build_identifier_filter_conditions(
+                self._build_linked_identifier_conditions(
                     identifier_filters=identifier_filters,
-                    identifier_column_map={IdentifierType.SCORER: ScoreEntry.scorer_class_identifier},
+                    identifier_type=IdentifierType.SCORER,
+                    hash_column=ScoreEntry.scorer_identifier_hash,
+                    identifier_entry=ScorerIdentifierEntry,
+                    per_row_columns={
+                        f"$.{ComponentIdentifier.KEY_EVAL_HASH}": ScoreEntry.scorer_eval_hash,
+                        f"$.{ComponentIdentifier.KEY_PYRIT_VERSION}": ScoreEntry.pyrit_version,
+                    },
                     caller="get_scores",
                 )
             )
@@ -4678,7 +4789,11 @@ class MemoryInterface(abc.ABC):
         Args:
             scenario_result: The scenario result to update.
         """
-        await self._run_database_operation_async(self._update_entry, ScenarioResultEntry(entry=scenario_result))
+        await self._run_database_operation_async(
+            self._update_entry,
+            ScenarioResultEntry(entry=scenario_result),
+            identifier=scenario_result.scenario_identifier,
+        )
 
     def _execute_get_request_from_response(self, *, response: Message) -> Message:
         """
@@ -4726,38 +4841,39 @@ class MemoryInterface(abc.ABC):
         """
         Build ``get_message_pieces`` conditions for identifier filters.
 
-        ``CONVERTER`` identifiers remain on the piece. ``TARGET`` identifiers moved to
-        the ``Conversations`` table, so target filters are applied via a subquery on
-        ``ConversationEntry`` correlated by ``conversation_id``. ``ATTACK`` identifiers
-        are no longer stamped on pieces (use ``get_attack_results`` instead) and are
-        rejected by ``_build_identifier_filter_conditions``.
+        A piece links each converter it applied in ``ConverterIdentifiers``, so each converter
+        filter selects the pieces that applied a matching converter. A conversation links its
+        target in ``TargetIdentifiers``, so target filters select the conversations whose linked
+        target matches. For both, ``$.pyrit_version`` matches the version that wrote the piece or
+        conversation. ``ATTACK`` identifiers are no longer stamped on pieces (use
+        ``get_attack_results`` instead) and are rejected.
 
         Args:
             identifier_filters (Sequence[IdentifierFilter]): The filters to convert.
 
         Returns:
             list[Any]: SQLAlchemy conditions for the message-piece query.
+
+        Raises:
+            ValueError: If a filter names an identifier type message pieces do not record.
         """
         conditions: list[Any] = []
-        piece_filters = [f for f in identifier_filters if f.identifier_type != IdentifierType.TARGET]
         target_filters = [f for f in identifier_filters if f.identifier_type == IdentifierType.TARGET]
-
-        if piece_filters:
-            conditions.extend(
-                self._build_identifier_filter_conditions(
-                    identifier_filters=piece_filters,
-                    identifier_column_map={
-                        IdentifierType.CONVERTER: PromptMemoryEntry.converter_identifiers,
-                    },
-                    caller="get_message_pieces",
+        for identifier_filter in identifier_filters:
+            if identifier_filter.identifier_type == IdentifierType.CONVERTER:
+                conditions.append(self._build_applied_converter_condition(identifier_filter=identifier_filter))
+            elif identifier_filter.identifier_type != IdentifierType.TARGET:
+                raise ValueError(
+                    f"get_message_pieces does not support identifier type {identifier_filter.identifier_type!r}. "
+                    "Supported: CONVERTER, TARGET"
                 )
-            )
         if target_filters:
-            target_conditions = self._build_identifier_filter_conditions(
+            target_conditions = self._build_linked_identifier_conditions(
                 identifier_filters=target_filters,
-                identifier_column_map={
-                    IdentifierType.TARGET: ConversationEntry.target_identifier,
-                },
+                identifier_type=IdentifierType.TARGET,
+                hash_column=ConversationEntry.target_identifier_hash,
+                identifier_entry=TargetIdentifierEntry,
+                per_row_columns={f"$.{ComponentIdentifier.KEY_PYRIT_VERSION}": ConversationEntry.pyrit_version},
                 caller="get_message_pieces",
             )
             conditions.append(
@@ -4766,6 +4882,53 @@ class MemoryInterface(abc.ABC):
                 )
             )
         return conditions
+
+    def _build_applied_converter_condition(self, *, identifier_filter: IdentifierFilter) -> Any:
+        """
+        Match the pieces that applied a converter whose identifier matches a converter filter.
+
+        A converter filter treats a piece's converters as a list: ``property_path`` is ``$`` and
+        ``array_element_path`` addresses each converter's identifier. One identifier row serves every
+        piece that applied that converter and keeps its first writer's stamps, so ``$.pyrit_version``
+        matches the version that wrote the piece, which readers report for each of its converters.
+
+        Args:
+            identifier_filter (IdentifierFilter): The ``CONVERTER`` filter.
+
+        Returns:
+            Any: A SQLAlchemy condition on ``PromptMemoryEntry``.
+
+        Raises:
+            ValueError: If the filter does not address each converter through ``array_element_path``.
+        """
+        if identifier_filter.property_path != "$" or identifier_filter.array_element_path is None:
+            raise ValueError(
+                "Converter filters match each applied converter: set property_path='$' and the converter "
+                f"property as array_element_path, not property_path={identifier_filter.property_path!r} with "
+                f"array_element_path={identifier_filter.array_element_path!r}."
+            )
+        converter_filter = IdentifierFilter(
+            identifier_type=IdentifierType.CONVERTER,
+            property_path=identifier_filter.array_element_path,
+            value=identifier_filter.value,
+        )
+        linked_pieces = select(PromptConverterIdentifierEntry.prompt_memory_entry_id)
+        if converter_filter.property_path == f"$.{ComponentIdentifier.KEY_PYRIT_VERSION}":
+            return and_(
+                PromptMemoryEntry.id.in_(linked_pieces),
+                self._get_condition_scalar_match(
+                    column=PromptMemoryEntry.pyrit_version, identifier_filter=converter_filter
+                ),
+            )
+        converter_conditions = self._build_linked_identifier_conditions(
+            identifier_filters=[converter_filter],
+            identifier_type=IdentifierType.CONVERTER,
+            hash_column=PromptConverterIdentifierEntry.converter_identifier_hash,
+            identifier_entry=ConverterIdentifierEntry,
+            per_row_columns={},
+            caller="get_message_pieces",
+        )
+        return PromptMemoryEntry.id.in_(linked_pieces.where(*converter_conditions))
 
     def _execute_get_message_pieces(
         self,
@@ -7997,7 +8160,6 @@ class MemoryInterface(abc.ABC):
                                 attack_result_id=attack_result_id,
                             ),
                         )
-                        conversation.target_identifier = target.model_dump()
                         conversation.target_identifier_hash = target.hash
             self._apply_attack_fields_in_session(session=session, entry=entry, update_fields=update_fields)
             return True
@@ -9546,13 +9708,8 @@ class MemoryInterface(abc.ABC):
         )
         score = None
         if row["score_id"] is not None:
-            scorer_identifier = (
-                ComponentIdentifier.model_validate(row["scorer_class_identifier"])
-                if row["scorer_class_identifier"]
-                else None
-            )
             score = ScenarioProgressScore(
-                scorer_name=scorer_identifier.class_name if scorer_identifier else "Unknown",
+                scorer_name=row["scorer_class_name"] or "Unknown",
                 score_type=row["score_type"],
                 status=ScoreStatus(row["score_status"]),
                 score_value=row["score_value"],
@@ -9617,9 +9774,11 @@ class MemoryInterface(abc.ABC):
             ScoreEntry.status.label("score_status"),
             ScoreEntry.score_rationale,
             ScoreEntry.score_category,
-            ScoreEntry.scorer_class_identifier,
+            ScorerIdentifierEntry.class_name.label("scorer_class_name"),
         ).outerjoin(
-            ScoreEntry,
+            outerjoin(
+                ScoreEntry, ScorerIdentifierEntry, ScorerIdentifierEntry.hash == ScoreEntry.scorer_identifier_hash
+            ),
             func.coalesce(AttackResultEntry.human_score_id, AttackResultEntry.automated_score_id) == ScoreEntry.id,
         )
 
@@ -10219,42 +10378,82 @@ class MemoryInterface(abc.ABC):
         if labels:
             conditions.append(self._get_scenario_result_label_condition(labels=labels))
 
-        validate_text_search(value=objective_target_endpoint, pattern=objective_target_endpoint_pattern)
-        if objective_target_endpoint or objective_target_endpoint_pattern is not None:
-            conditions.append(
-                self._get_condition_json_property_match(
-                    json_column=ScenarioResultEntry.objective_target_identifier,
-                    property_path="$.endpoint",
-                    value=objective_target_endpoint,
-                    value_pattern=objective_target_endpoint_pattern,
-                    partial_match=objective_target_endpoint_pattern is None,
+        for property_path, value, pattern in (
+            ("$.endpoint", objective_target_endpoint, objective_target_endpoint_pattern),
+            ("$.model_name", objective_target_model_name, objective_target_model_name_pattern),
+        ):
+            validate_text_search(value=value, pattern=pattern)
+            if value or pattern is not None:
+                target_condition = self._get_condition_json_property_match(
+                    json_column=TargetIdentifierEntry.identifier_json,
+                    property_path=property_path,
+                    value=value,
+                    value_pattern=pattern,
+                    partial_match=pattern is None,
                 )
-            )
-
-        validate_text_search(value=objective_target_model_name, pattern=objective_target_model_name_pattern)
-        if objective_target_model_name or objective_target_model_name_pattern is not None:
-            conditions.append(
-                self._get_condition_json_property_match(
-                    json_column=ScenarioResultEntry.objective_target_identifier,
-                    property_path="$.model_name",
-                    value=objective_target_model_name,
-                    value_pattern=objective_target_model_name_pattern,
-                    partial_match=objective_target_model_name_pattern is None,
+                conditions.append(
+                    ScenarioResultEntry.objective_target_identifier_hash.in_(
+                        select(TargetIdentifierEntry.hash).where(target_condition)
+                    )
                 )
-            )
 
         if identifier_filters:
-            conditions.extend(
-                self._build_identifier_filter_conditions(
-                    identifier_filters=identifier_filters,
-                    identifier_column_map={
-                        IdentifierType.SCORER: ScenarioResultEntry.objective_scorer_identifier,
-                        IdentifierType.TARGET: ScenarioResultEntry.objective_target_identifier,
-                    },
-                    caller="get_scenario_results",
-                )
-            )
+            conditions.extend(self._build_scenario_result_identifier_conditions(identifier_filters=identifier_filters))
 
+        return conditions
+
+    def _build_scenario_result_identifier_conditions(
+        self, *, identifier_filters: Sequence[IdentifierFilter]
+    ) -> "list[ColumnElement[bool]]":
+        """
+        Match scenario results through their objective target and scorer links.
+
+        Args:
+            identifier_filters (Sequence[IdentifierFilter]): The ``TARGET`` and ``SCORER`` filters.
+
+        Returns:
+            list[ColumnElement[bool]]: SQLAlchemy conditions for the scenario result query.
+
+        Raises:
+            ValueError: If a filter names another identifier type.
+        """
+        for identifier_filter in identifier_filters:
+            if identifier_filter.identifier_type not in (IdentifierType.SCORER, IdentifierType.TARGET):
+                raise ValueError(
+                    f"get_scenario_results does not support identifier type {identifier_filter.identifier_type!r}. "
+                    "Supported: SCORER, TARGET"
+                )
+        pyrit_version_path = f"$.{ComponentIdentifier.KEY_PYRIT_VERSION}"
+        conditions: list[ColumnElement[bool]] = []
+        for identifier_type, hash_column, identifier_entry, per_row_columns in (
+            (
+                IdentifierType.SCORER,
+                ScenarioResultEntry.objective_scorer_identifier_hash,
+                ScorerIdentifierEntry,
+                {
+                    f"$.{ComponentIdentifier.KEY_EVAL_HASH}": ScenarioResultEntry.objective_scorer_eval_hash,
+                    pyrit_version_path: ScenarioResultEntry.pyrit_version,
+                },
+            ),
+            (
+                IdentifierType.TARGET,
+                ScenarioResultEntry.objective_target_identifier_hash,
+                TargetIdentifierEntry,
+                {pyrit_version_path: ScenarioResultEntry.pyrit_version},
+            ),
+        ):
+            typed_filters = [f for f in identifier_filters if f.identifier_type == identifier_type]
+            if typed_filters:
+                conditions.extend(
+                    self._build_linked_identifier_conditions(
+                        identifier_filters=typed_filters,
+                        identifier_type=identifier_type,
+                        hash_column=hash_column,
+                        identifier_entry=identifier_entry,
+                        per_row_columns=per_row_columns,
+                        caller="get_scenario_results",
+                    )
+                )
         return conditions
 
     def _query_scenario_result_entries(

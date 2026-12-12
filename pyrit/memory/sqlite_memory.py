@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+import sqlite3
 import threading
 import uuid
 import weakref
@@ -225,6 +226,9 @@ class SQLiteMemory(MemoryInterface, metaclass=Singleton):
     # Concurrent scenario writers can wait several seconds for SQLite's single write lock,
     # which outlasts sqlite3's 5 second default.
     _FILE_BUSY_TIMEOUT_SECONDS: ClassVar[float] = 30.0
+    # Memory migrations drop columns natively and analytics materializes reused projections;
+    # SQLite added both in 3.35.
+    _MINIMUM_SQLITE_VERSION: ClassVar[tuple[int, int, int]] = (3, 35, 0)
 
     def __init__(
         self,
@@ -248,6 +252,7 @@ class SQLiteMemory(MemoryInterface, metaclass=Singleton):
             silent (bool): If True, suppresses schema migration console output.
                 Defaults to False.
         """
+        self._require_supported_sqlite()
         super().__init__()
 
         if db_path == ":memory:":
@@ -273,6 +278,21 @@ class SQLiteMemory(MemoryInterface, metaclass=Singleton):
         if not _defer_initialization:
             self._initialize_schema()
             self._initialized = True
+
+    @classmethod
+    def _require_supported_sqlite(cls) -> None:
+        """
+        Fail before connecting when Python links an SQLite older than memory supports.
+
+        Raises:
+            RuntimeError: If the linked SQLite library is older than the minimum version.
+        """
+        if sqlite3.sqlite_version_info < cls._MINIMUM_SQLITE_VERSION:
+            required = ".".join(str(part) for part in cls._MINIMUM_SQLITE_VERSION)
+            raise RuntimeError(
+                f"SQLite memory requires SQLite {required} or newer, but this Python links SQLite "
+                f"{sqlite3.sqlite_version}. Use a uv- or conda-managed Python, which bundles a newer SQLite."
+            )
 
     def _initialize_schema(self) -> None:
         if self.engine is None:

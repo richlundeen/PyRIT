@@ -20,7 +20,15 @@ from pyrit.memory.analytics_sql import (
     JsonScalar,
     UuidHex,
 )
-from pyrit.memory.memory_models import AttackResultEntry, ConversationEntry, FindingEvidenceEntry, ScenarioResultEntry
+from pyrit.memory.memory_models import (
+    AttackResultEntry,
+    ConversationEntry,
+    FindingEvidenceEntry,
+    ScenarioIdentifierEntry,
+    ScenarioResultEntry,
+    ScorerIdentifierEntry,
+    TargetIdentifierEntry,
+)
 from pyrit.models import SCENARIO_CONVERSATIONS_METADATA_KEY, ScenarioDatasetPreparation
 
 if TYPE_CHECKING:
@@ -160,9 +168,9 @@ class _ScenarioHistoryQueries:
             ScenarioResultEntry.scenario_name,
             ScenarioResultEntry.scenario_version,
             ScenarioResultEntry.pyrit_version,
-            ScenarioResultEntry.scenario_identifier,
-            ScenarioResultEntry.objective_target_identifier,
-            ScenarioResultEntry.objective_scorer_identifier,
+            ScenarioIdentifierEntry.identifier_json.label("scenario_identifier"),
+            TargetIdentifierEntry.identifier_json.label("objective_target_identifier"),
+            ScorerIdentifierEntry.identifier_json.label("objective_scorer_identifier"),
             ScenarioResultEntry.scenario_run_state,
             ScenarioResultEntry.labels,
             ScenarioResultEntry.operation_id,
@@ -185,6 +193,21 @@ class _ScenarioHistoryQueries:
                     strict=True,
                 )
             ),
+        )
+        # Each run's identifiers live in their identifier tables; a run that links none reads as empty.
+        statement = (
+            statement.select_from(ScenarioResultEntry)
+            .outerjoin(
+                ScenarioIdentifierEntry, ScenarioIdentifierEntry.hash == ScenarioResultEntry.scenario_identifier_hash
+            )
+            .outerjoin(
+                TargetIdentifierEntry,
+                TargetIdentifierEntry.hash == ScenarioResultEntry.objective_target_identifier_hash,
+            )
+            .outerjoin(
+                ScorerIdentifierEntry,
+                ScorerIdentifierEntry.hash == ScenarioResultEntry.objective_scorer_identifier_hash,
+            )
         )
         if conditions:
             statement = statement.where(and_(*conditions))

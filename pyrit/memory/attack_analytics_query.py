@@ -19,7 +19,6 @@ No statement joins scores, messages, or conversation histories.
 from __future__ import annotations
 
 import json
-import sqlite3
 from dataclasses import dataclass
 from datetime import UTC
 from typing import TYPE_CHECKING, Any, ClassVar, assert_never
@@ -703,16 +702,12 @@ class AttackAnalyticsQueryCompiler:
     @staticmethod
     def _materialize_sqlite(values: CTE) -> CTE:
         """
-        Evaluate reused JSON projections once on SQLite versions with optimization fences.
+        Evaluate reused JSON projections once on SQLite.
 
         Returns:
-            CTE: A query-local materialized projection, or identical unhinted SQL for older SQLite.
+            CTE: A query-local materialized projection; other dialects ignore the hint.
         """
-        return (
-            values.prefix_with("MATERIALIZED", dialect="sqlite")
-            if sqlite3.sqlite_version_info >= (3, 35, 0)
-            else values
-        )
+        return values.prefix_with("MATERIALIZED", dialect="sqlite")
 
     def _likely_sqlite(self, condition: ColumnElement[bool]) -> ColumnElement[bool]:
         """
