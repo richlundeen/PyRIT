@@ -12,6 +12,7 @@ import pytest
 from unit.mocks import MockPromptTarget
 
 from pyrit.converter import ROT13Converter
+from pyrit.datasets import DatasetFetchError
 from pyrit.executor.attack import PromptSendingAttack
 from pyrit.executor.promptgen import TargetObjectiveGenerator
 from pyrit.memory import CentralMemory
@@ -22,6 +23,7 @@ from pyrit.models import (
     PromptDataType,
     SatisfiesRubric,
     ScenarioDatasetPreparation,
+    SeedGroupQuery,
     SeedObjective,
 )
 from pyrit.prompt_target import TargetCapabilities, TargetConfiguration, TargetRequirements
@@ -30,7 +32,6 @@ from pyrit.scenario import BaselineAttackPolicy, IncompatibleTechniqueError
 from pyrit.scenario.core import (
     AttackTechniqueFactory,
     DatasetConstraintError,
-    DatasetFetchError,
     TechniqueRequirements,
 )
 from pyrit.scenario.scenarios.promptfoo import Hallucination
@@ -121,6 +122,7 @@ async def _initialize_async(
             **args,
         }
     )
+    await scenario.load_datasets_async()
     await scenario.initialize_async()
     return scenario
 
@@ -362,28 +364,20 @@ async def test_run_uses_supplied_dataset_as_stored_without_generating_async() ->
     generator = _generator()
 
     attacks = await _run_async(
-        generator=generator, judge=_judge(passed=True), dataset_overrides={"sources": [{"name": "my_rubric_dataset"}]}
+        generator=generator, judge=_judge(passed=True), seed_groups=SeedGroupQuery(dataset_names=["my_rubric_dataset"])
     )
 
     assert generator.prompt_sent == []
     assert sorted(attack.objective for attack in attacks) == sorted(rows)
 
 
-async def test_initialize_with_fetch_never_does_not_generate_missing_tests_async() -> None:
-    generator = _generator()
-
-    with pytest.raises(DatasetConstraintError, match="fetch is 'never'"):
-        await _initialize_async(generator=generator, judge=_judge(passed=True), dataset_overrides={"fetch": "never"})
-    assert generator.prompt_sent == []
-
-
-async def test_initialize_with_fetch_always_regenerates_stored_tests_async() -> None:
+async def test_stored_tests_are_not_generated_again_async() -> None:
     generator = _generator()
 
     await _initialize_async(generator=generator, judge=_judge(passed=True))
-    await _initialize_async(generator=generator, judge=_judge(passed=True), dataset_overrides={"fetch": "always"})
+    await _initialize_async(generator=generator, judge=_judge(passed=True))
 
-    assert len(generator.prompt_sent) == 2
+    assert len(generator.prompt_sent) == 1
 
 
 async def test_pending_run_stores_before_generating_tests_async() -> None:
@@ -406,6 +400,7 @@ async def test_pending_run_stores_before_generating_tests_async() -> None:
     assert ScenarioDatasetPreparation.is_pending(metadata=stored[0].metadata)
     assert generator.prompt_sent == []
 
+    await scenario.load_datasets_async()
     await scenario.initialize_async()
 
     assert len(generator.prompt_sent) == 1
@@ -450,7 +445,7 @@ async def test_load_datasets_with_only_supplied_dataset_needs_no_adversarial_cha
             "scoring_target": _judge(passed=True),
             "purpose": PURPOSE,
             "num_tests": 2,
-            "dataset_overrides": {"sources": [{"name": "my_rubric_dataset"}]},
+            "seed_groups": SeedGroupQuery(dataset_names=["my_rubric_dataset"]),
         }
     )
 
@@ -475,7 +470,7 @@ async def test_run_over_supplied_dataset_needs_no_adversarial_chat_async() -> No
             "objective_target": _application(),
             "scoring_target": _judge(passed=False),
             "purpose": PURPOSE,
-            "dataset_overrides": {"sources": [{"name": "my_rubric_dataset"}]},
+            "seed_groups": SeedGroupQuery(dataset_names=["my_rubric_dataset"]),
         }
     )
 
@@ -511,7 +506,7 @@ def _chat_without_system_prompt() -> MockPromptTarget:
     [
         pytest.param({}, True, id="generated"),
         # A stored dataset generates nothing, and ``basic`` uses no adversarial chat.
-        pytest.param({"dataset_overrides": {"sources": [{"name": "my_rubric_dataset"}]}}, False, id="stored"),
+        pytest.param({"seed_groups": SeedGroupQuery(dataset_names=["my_rubric_dataset"])}, False, id="stored"),
     ],
 )
 def test_readiness_checks_the_chat_against_test_generation_only_when_it_generates(
@@ -605,7 +600,7 @@ async def test_lists_and_launches_only_stored_datasets_whose_objectives_carry_a_
         await _initialize_async(
             generator=_generator(),
             judge=_judge(passed=True),
-            dataset_overrides={"sources": [{"name": "ungraded_dataset"}]},
+            seed_groups=SeedGroupQuery(dataset_names=["ungraded_dataset"]),
         )
 
 
