@@ -33,6 +33,8 @@ from pyrit.scenario.run._scenario_run_plan import build_run_plan
 from pyrit.scenario.run._scenario_run_progress import drop_finished_objectives_async
 from pyrit.scenario.run.scenario_identity import _build_scenario_identifier, get_run_params_from_identifier
 from pyrit.scenario.scenarios.adaptive import ImageTechniqueAdaptive, TextAdaptive
+from pyrit.scenario.scenarios.airt import Jailbreak
+from pyrit.scenario.scenarios.garak import Suffix
 from pyrit.score import SubStringScorer
 
 _OBJECTIVES = ("first objective", "second objective")
@@ -183,15 +185,25 @@ class _FiveTrialScenario(_MatrixScenario):
     ("scenario_class", "identity_params", "expected"),
     [
         # A single trial, and runs saved before trials existed, have no count in their identity.
-        (_MatrixScenario, {"marker": "saved"}, {"marker": "saved", "trials_per_objective": 1}),
-        (_MatrixScenario, {"trials_per_objective": 3}, {"trials_per_objective": 3}),
+        (
+            _MatrixScenario,
+            {"marker": "saved"},
+            {"marker": "saved", "trials_per_objective": 1, "stop_on_success": False},
+        ),
+        (_MatrixScenario, {"trials_per_objective": 3}, {"trials_per_objective": 3, "stop_on_success": False}),
         # A missing count is one trial even where the class default is more.
-        (_FiveTrialScenario, {}, {"trials_per_objective": 1}),
-        # Scenarios that don't offer trials get no count.
+        (_FiveTrialScenario, {}, {"trials_per_objective": 1, "stop_on_success": False}),
+        (_MatrixScenario, {"stop_on_success": True}, {"trials_per_objective": 1, "stop_on_success": True}),
+        # Suffix has its own build, and offers stop_on_success in additional_parameters.
+        (Suffix, {}, {"trials_per_objective": 1, "stop_on_success": False}),
+        (Suffix, {"stop_on_success": True}, {"trials_per_objective": 1, "stop_on_success": True}),
+        # Jailbreak has its own build too, and doesn't offer it.
+        (Jailbreak, {}, {"trials_per_objective": 1}),
+        # Scenarios that don't offer either get neither.
         (TextAdaptive, {"marker": "saved"}, {"marker": "saved"}),
     ],
 )
-def test_run_params_from_identity_read_a_missing_trial_count_as_one(
+def test_run_params_from_identity_fill_in_what_the_identity_leaves_out(
     scenario_class: type[Scenario], identity_params: dict[str, object], expected: dict[str, object]
 ) -> None:
     assert get_run_params_from_identifier(scenario_class, identity_params=identity_params) == expected
