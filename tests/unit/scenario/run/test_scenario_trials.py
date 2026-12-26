@@ -220,9 +220,11 @@ async def test_a_scenario_that_takes_no_trial_count_runs_its_own_async() -> None
 
 
 @pytest.mark.usefixtures("patch_central_database", "test_technique")
-async def test_trials_must_be_positive_async() -> None:
-    scenario = _make_scenario(target=MockPromptTarget(), trials=0)
-    with pytest.raises(ValueError, match="trials_per_objective must be at least 1"):
+@pytest.mark.parametrize("name", ["trials_per_objective", "max_concurrency"])
+async def test_counts_must_be_positive_async(name: str) -> None:
+    scenario = _MatrixScenario()
+    scenario.set_params_from_args(args={"objective_target": MockPromptTarget(), name: 0})
+    with pytest.raises(ValueError, match=f"{name} must be at least 1"):
         await ScenarioRunner(scenario).prepare_async()
 
 

@@ -284,6 +284,7 @@ class ScenarioRunner:
             technique_converters=settings.technique_converters,
             seed_groups_by_dataset=seed_groups_by_dataset,
             include_baseline=settings.include_baseline,
+            stop_on_success=settings.stop_on_success,
             incompatible_technique_policy=settings.incompatible_technique_policy,
             requirements=self.scenario.get_requirements(),
             adversarial_chat=self._components.technique_checker.adversarial_chat,

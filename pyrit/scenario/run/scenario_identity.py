@@ -13,7 +13,7 @@ from pyrit.models import (
     ScorerEvaluationIdentifier,
     config_hash,
 )
-from pyrit.scenario.core.scenario_parameters import _COMMON_PARAMETER_NAMES
+from pyrit.scenario.core.scenario_parameters import _COMMON_PARAMETER_NAMES, STOP_ON_SUCCESS_PARAMETER
 from pyrit.score import CompatibleScorers
 
 if TYPE_CHECKING:
@@ -46,6 +46,9 @@ def _build_scenario_identifier(scenario: Scenario) -> ScenarioIdentifier:
     if settings.trials_per_objective != 1:
         # A single trial is left out, as in the runs saved before trials existed.
         params[_TRIALS] = settings.trials_per_objective
+    if settings.stop_on_success:
+        # Left out when it's off, as in the runs saved before scenarios took it.
+        params[STOP_ON_SUCCESS_PARAMETER.name] = True
     return ScenarioIdentifier.of(
         scenario,
         params=params,

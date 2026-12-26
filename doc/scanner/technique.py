@@ -230,18 +230,8 @@ await output_scenario_async(demo_result)  # type: ignore
 #
 # ### Parameters
 #
-# `stop_on_success` (default `False`) stops trying techniques for an objective once any attempt
-# achieves it. Each objective tries the baseline first, when it is included, then each selected
-# technique in order, while different objectives run at the same time. Results then report, per
-# dataset, how many objectives any attempt achieved, with no per-technique rates or separate
-# baseline to compare. An attempt that raises an error is recorded, and the objective's next
-# attempt starts. If no attempt achieves the objective and any attempt errored, the objective is
-# incomplete, not a failure. It is also incomplete at once, without trying the remaining techniques,
-# when an attempt fails before its error result is stored, for example when its inputs cannot be
-# built or its result cannot be stored. When the run retries or resumes it, only the attempts that errored,
-# reported a preparation failure, or never ran are sent again; the others' stored results are reused.
-# Set it with `--stop-on-success true` in `pyrit_scan` or `pyrit_shell`, in a preset's scenario
-# parameters, or with `"stop_on_success": True` in `set_params_from_args`.
+# `Sweep` has no parameters of its own. With `stop_on_success`, it stops trying techniques on an objective
+# once one succeeds (see [Common Scenario Parameters](../code/scenarios/1_common_scenario_parameters.ipynb)).
 #
 # The default selection is every registered technique tagged `light`:
 

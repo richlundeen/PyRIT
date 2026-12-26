@@ -52,7 +52,11 @@ from pyrit.scenario.core.default_objective_scorer import (
     get_registered_default_objective_scorer,
 )
 from pyrit.scenario.core.objective_scorer_selector import ObjectiveScorerSelector
-from pyrit.scenario.core.scenario_parameters import _resolve_objective_target, get_common_parameters
+from pyrit.scenario.core.scenario_parameters import (
+    STOP_ON_SUCCESS_PARAMETER,
+    _resolve_objective_target,
+    get_common_parameters,
+)
 from pyrit.scenario.core.scenario_requirements import ScenarioRequirements
 from pyrit.scenario.core.scenario_settings import ScenarioSettings, _describe_seed_groups, _resolve_seed_groups
 from pyrit.scenario.core.scenario_target_defaults import get_default_scorer_target
@@ -384,11 +388,13 @@ class Scenario(ABC):
 
         Returns:
             ScenarioRunSizeEstimate: By default, every seed group with every technique, and once more for the baseline.
+                Each seed group counts once when the run stops on success.
         """
         return estimate_matrix_atomic_attacks(
             seed_group_count=seed_group_count,
             technique_count=len(self.settings.techniques),
             include_baseline=self.settings.include_baseline,
+            stop_on_success=self.settings.stop_on_success,
         )
 
     # ===== For authors: override for something unusual =====
@@ -401,6 +407,10 @@ class Scenario(ABC):
         ``build_matrix_atomic_attacks_async``, or to build something else. Take the seed groups, techniques, target and
         scorer from ``context``: the runner has already chosen and checked them. The techniques are all the selected
         ones, so leave out what can't run.
+
+        A scenario that overrides this no longer offers ``stop_on_success``, because its build may not follow it.
+        ``build_matrix_atomic_attacks_async`` does, so when yours calls that, offer it again: return
+        ``STOP_ON_SUCCESS_PARAMETER`` from ``additional_parameters``.
 
         Args:
             context (ScenarioContext): What the run sends, and where.
@@ -677,11 +687,16 @@ class Scenario(ABC):
         """
         List every parameter a run can set: the common ones, except ``UNSUPPORTED_PARAMETERS``, and the scenario's own.
 
+        ``stop_on_success`` is only common to scenarios with the default ``_build_atomic_attacks_async``.
+
         Returns:
             list[Parameter]: The parameters.
         """
         common = get_common_parameters(default_trials=cls.TRIALS_PER_OBJECTIVE)
-        supported = [parameter for parameter in common if parameter.name not in cls.UNSUPPORTED_PARAMETERS]
+        unsupported = set(cls.UNSUPPORTED_PARAMETERS)
+        if not cls._uses_default_build():
+            unsupported.add(STOP_ON_SUCCESS_PARAMETER.name)
+        supported = [parameter for parameter in common if parameter.name not in unsupported]
         return [*supported, *cls.additional_parameters()]
 
     @classmethod
@@ -737,13 +752,13 @@ class Scenario(ABC):
             logger.info(f"Using default objective scorer: {type(self._configured_objective_scorer).__name__}")
         return self._configured_objective_scorer
 
-    @property
-    def _uses_default_build(self) -> bool:
-        return type(self)._build_atomic_attacks_async is Scenario._build_atomic_attacks_async
+    @classmethod
+    def _uses_default_build(cls) -> bool:
+        return cls._build_atomic_attacks_async is Scenario._build_atomic_attacks_async
 
     def _refuse_overrides_without_own_build(self) -> None:
         # With the default build, readiness would check what these overrides say, and the run would do something else.
-        if not self._uses_default_build:
+        if not self._uses_default_build():
             return
         for name in ("_describe_technique", "_get_objective_scorers_for_dataset"):
             if getattr(type(self), name) is not getattr(Scenario, name):
@@ -821,7 +836,7 @@ class Scenario(ABC):
             requirements=requirements,
             technique_checker=technique_checker,
             scorer_selector=scorer_selector,
-            uses_default_build=self._uses_default_build,
+            uses_default_build=self._uses_default_build(),
             add_target_and_scorer_checks=self._check_own_targets_and_scorers,
             datasets=datasets,
             seed_group_selector=seed_group_selector,
@@ -868,6 +883,7 @@ class Scenario(ABC):
             incompatible_technique_policy=IncompatibleTechniquePolicy(
                 params.get("incompatible_technique_policy") or self.INCOMPATIBLE_TECHNIQUE_POLICY
             ),
+            stop_on_success=params.get("stop_on_success", False),
             trials_per_objective=params.get("trials_per_objective", self.TRIALS_PER_OBJECTIVE),
             max_concurrency=params.get("max_concurrency", 4),
             max_retries=params.get("max_retries", 0),

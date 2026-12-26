@@ -330,6 +330,33 @@ await output_scenario_async(baseline_result, sort_groups_by_success_rate=True)
 # more than one trial with `use_cached`, since a reused result stands for one run of its objective.
 
 # %% [markdown]
+# ## Stop on Success
+#
+# With `stop_on_success`, a run stops trying techniques on an objective once one succeeds. Each objective
+# tries the baseline first, if there is one, then each selected technique in order, while different
+# objectives run at the same time. It is off by default.
+#
+# Results are then grouped by dataset, and say how many objectives any attempt achieved. Don't compare the
+# techniques' success rates, because later techniques only get the objectives that earlier ones failed. With
+# several trials, each trial stops on its own.
+#
+# An attempt that raises an error is recorded, and the objective's next attempt starts. If no attempt
+# succeeds and one had an error, the objective is incomplete, not a failure. It is also incomplete at once
+# when an attempt fails before its error result is stored. When the run retries or resumes it, only the
+# attempts that didn't finish are sent again.
+#
+# ```python
+# scenario = Leakage()
+# scenario.set_params_from_args(args={"objective_target": objective_target, "stop_on_success": True})
+# result = await ScenarioRunner(scenario).run_async()
+# ```
+#
+# Use `--stop-on-success true` on the CLI or `stop_on_success: true` in YAML. Only scenarios that send every
+# seed group with every technique offer it: `BadCharacters`, `Cyber`, `Doctor`, `Hallucination`, `Leakage`,
+# `Suffix`, and `Sweep`. So do your own, unless they override `_build_atomic_attacks_async`. Adaptive
+# scenarios always stop on success.
+
+# %% [markdown]
 # ## Custom Scorers
 #
 # By default, `RedTeamAgent` uses the registered default objective scorer. Without one, it judges on

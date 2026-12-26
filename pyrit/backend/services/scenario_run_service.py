@@ -216,6 +216,7 @@ _SAFE_SCENARIO_PARAMETER_NAMES = frozenset(
         "num_jailbreaks",
         "sub_harm",
         "incompatible_technique_policy",
+        "stop_on_success",
         "trials_per_objective",
         "version",
     }

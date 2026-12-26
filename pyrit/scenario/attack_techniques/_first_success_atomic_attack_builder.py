@@ -4,9 +4,7 @@
 """
 Build one atomic attack per objective, which tries the baseline and then each technique until one succeeds.
 
-``matrix_atomic_attack_builder`` is the other way to combine techniques and seed groups: it sends each seed group with
-every technique. Both build from the same ``ScenarioContext``, and each has an estimate to go with its build, so a
-scenario switches by calling the other module's pair in ``_build_atomic_attacks_async`` and ``_estimate_one_trial``.
+``build_matrix_atomic_attacks_async`` uses this when the run stops on success.
 """
 
 from __future__ import annotations
@@ -15,31 +13,25 @@ import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from pyrit.common.async_compatibility import run_legacy_sync_async
 from pyrit.executor.attack import (
     AttackScoringConfig,
     PromptSendingAttack,
     SequenceCompletionPolicy,
     SequentialAttack,
 )
-from pyrit.models import (
-    ScenarioRunSizeComponent,
-    ScenarioRunSizeEstimate,
-    ScenarioRunSizeFactor,
-    SeedGroupRequirements,
-)
+from pyrit.models import SeedGroupRequirements
 from pyrit.scenario.attack_techniques.atomic_attack import AtomicAttack, name_objective_attacks
 from pyrit.scenario.attack_techniques.attack_technique import AttackTechnique
 from pyrit.scenario.attack_techniques.matrix_atomic_attack_builder import MatrixAtomicAttackBuilder
 from pyrit.scenario.attack_techniques.technique_requirements import TechniqueRequirements
-from pyrit.scenario.attack_techniques.technique_resolution import resolve_technique_factories
 from pyrit.scenario.core.objective_scorer_selector import ObjectiveScorerSelector
 from pyrit.score import CompatibleScorers
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from pyrit.executor.attack import SequentialChildAttack
+    from pyrit.scenario.attack_techniques.attack_technique_factory import AttackTechniqueFactory
     from pyrit.scenario.core.scenario_context import ScenarioContext
     from pyrit.score import ScorerSelection
 
@@ -52,65 +44,22 @@ _BASELINE_TECHNIQUE_NAME = "baseline"
 _OBJECTIVE_ONLY_SEQUENCE = TechniqueRequirements(seed_group=SeedGroupRequirements(objective_only=True, try_adapt=True))
 
 
-async def build_first_success_atomic_attacks_async(*, context: ScenarioContext) -> list[AtomicAttack]:
+def build_first_success_atomic_attacks(
+    *, context: ScenarioContext, technique_factories: Mapping[str, AttackTechniqueFactory]
+) -> list[AtomicAttack]:
     """
     Build one attack per objective, which tries the baseline and then each technique until one succeeds.
 
-    The techniques are tried in the order they were selected. Results are grouped by dataset.
+    Results are grouped by dataset.
 
     Args:
         context (ScenarioContext): What the scenario builds its attacks from.
+        technique_factories (Mapping[str, AttackTechniqueFactory]): The selected techniques, by name and in the order
+            to try them.
 
     Returns:
         list[AtomicAttack]: The attacks, or none when no selected technique can run any objective, so that the run is
             refused.
-    """
-    # A factory can read attack templates from disk.
-    return await run_legacy_sync_async(_build_first_success_atomic_attacks, context=context)
-
-
-def estimate_first_success_atomic_attacks(
-    *, seed_group_count: int, technique_count: int, include_baseline: bool
-) -> ScenarioRunSizeEstimate:
-    """
-    Estimate what ``build_first_success_atomic_attacks_async`` builds: one attack per objective.
-
-    Args:
-        seed_group_count (int): The most seed groups the run keeps.
-        technique_count (int): The selected techniques.
-        include_baseline (bool): Whether the run has a baseline.
-
-    Returns:
-        ScenarioRunSizeEstimate: The estimate for one trial, with the most attempts per objective in its note.
-    """
-    attempts = technique_count + int(include_baseline)
-    order = "the baseline, then each technique" if include_baseline else "each technique"
-    return ScenarioRunSizeEstimate(
-        total_attack_count=seed_group_count,
-        components=[
-            ScenarioRunSizeComponent(
-                label="Objectives (stop on success)",
-                count=seed_group_count,
-                factors=[ScenarioRunSizeFactor(label="selected seed-group estimate", count=seed_group_count)]
-                if seed_group_count
-                else [],
-                note=f"Each objective tries up to {attempts} attempts in order: {order}.",
-            )
-        ],
-        effective_parameters={"stop_on_success": True, "max_attempts_per_objective": attempts},
-        note=(
-            f"Counts one unit per objective. Each unit runs up to {attempts} attempts and stops at the "
-            "first success; attempts and retries are not counted separately."
-        ),
-    )
-
-
-def _build_first_success_atomic_attacks(*, context: ScenarioContext) -> list[AtomicAttack]:
-    """
-    Do the work of ``build_first_success_atomic_attacks_async``, which calls this in a thread.
-
-    Returns:
-        list[AtomicAttack]: The attacks.
     """
     attacks: list[AtomicAttack] = []
     has_technique = not context.scenario_techniques
@@ -124,7 +73,7 @@ def _build_first_success_atomic_attacks(*, context: ScenarioContext) -> list[Ato
             requirements_by_dataset=context.requirements.objective_scorer_by_dataset,
         )
         cells = MatrixAtomicAttackBuilder(context=replace(context, objective_scorer_selector=only_judge)).build(
-            technique_factories=resolve_technique_factories(context=context),
+            technique_factories=technique_factories,
             dataset_groups={dataset_name: seed_groups},
             technique_converters=context.technique_converters,
         )
@@ -164,7 +113,8 @@ def _build_sequences(
     seed_groups = context.seed_groups_by_dataset[dataset_name]
     for name, seed_group in name_objective_attacks(prefix=dataset_name, seed_groups=seed_groups):
         children: list[SequentialChildAttack] = []
-        if context.include_baseline:
+        # As in the matrix, the baseline leaves out what it can't send.
+        if context.include_baseline and not context.requirements.baseline_seed_group.check(seed_group=seed_group):
             children.append(
                 baseline.to_sequential_child(
                     seed_group=seed_group, objective_scorer=judge.scorer, technique_name=_BASELINE_TECHNIQUE_NAME

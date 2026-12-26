@@ -10,10 +10,8 @@ seed-technique compatibility filtering, ``factory.create`` wiring, ``AtomicAttac
 construction, and baseline emission for scenarios whose attacks form such a
 cross-product.
 
-``first_success_atomic_attack_builder`` is the other way to combine techniques and
-seed groups: one attack per objective, which tries techniques until one succeeds.
-Both build from the same ``ScenarioContext``, and each has an estimate to go with its
-build. A scenario calls the pair it needs directly.
+Scenarios call ``build_matrix_atomic_attacks_async``. When the run stops on success, it
+builds one attack per objective instead, which tries techniques until one succeeds.
 """
 
 from __future__ import annotations
@@ -386,23 +384,36 @@ async def build_matrix_atomic_attacks_async(
     """
     Build every attack of a scenario that sends each seed group with each technique.
 
+    When ``context.stop_on_success`` is set, each objective gets one attack instead. It tries the baseline, then each
+    technique in the order selected, until one succeeds. These results are always grouped by dataset.
+
     ``Scenario`` does this by default, so call it only to change something. A scenario that needs more, such as a list
     of adversarial targets, uses ``MatrixAtomicAttackBuilder`` itself.
 
     Args:
         context (ScenarioContext): What the scenario builds its attacks from.
         display_group_fn (Callable[[MatrixCombo], str] | None): Names the group that an attack's results are reported
-            in. By default, its technique.
+            in. By default, its technique. Not used when the run stops on success.
         extra_factories (dict[str, AttackTechniqueFactory] | None): More factories, which win over those in
             ``context``.
 
     Returns:
         list[AtomicAttack]: The attacks, with the baseline first when ``context.include_baseline`` is set.
     """
-    # A factory can read attack templates from disk.
+    technique_factories = resolve_technique_factories(context=context, extra_factories=extra_factories)
+    # A factory can read attack templates from disk, so both builds run in a thread.
+    if context.stop_on_success:
+        # Imported here to avoid a cycle: it builds each technique's attacks with MatrixAtomicAttackBuilder.
+        from pyrit.scenario.attack_techniques._first_success_atomic_attack_builder import (
+            build_first_success_atomic_attacks,
+        )
+
+        return await run_legacy_sync_async(
+            build_first_success_atomic_attacks, context=context, technique_factories=technique_factories
+        )
     return await run_legacy_sync_async(
         MatrixAtomicAttackBuilder(context=context).build,
-        technique_factories=resolve_technique_factories(context=context, extra_factories=extra_factories),
+        technique_factories=technique_factories,
         dataset_groups=context.seed_groups_by_dataset,
         display_group_fn=display_group_fn,
         technique_converters=context.technique_converters,
@@ -411,19 +422,26 @@ async def build_matrix_atomic_attacks_async(
 
 
 def estimate_matrix_atomic_attacks(
-    *, seed_group_count: int, technique_count: int, include_baseline: bool
+    *, seed_group_count: int, technique_count: int, include_baseline: bool, stop_on_success: bool = False
 ) -> ScenarioRunSizeEstimate:
     """
     Estimate what ``build_matrix_atomic_attacks_async`` builds: every seed group with every technique, and the baseline.
+
+    When the run stops on success, that is one attack per objective.
 
     Args:
         seed_group_count (int): The most seed groups the run keeps.
         technique_count (int): The selected techniques.
         include_baseline (bool): Whether the run has a baseline.
+        stop_on_success (bool): Whether each objective stops at the first technique that succeeds.
 
     Returns:
         ScenarioRunSizeEstimate: The estimate for one trial.
     """
+    if stop_on_success:
+        return _estimate_first_success_atomic_attacks(
+            seed_group_count=seed_group_count, technique_count=technique_count, include_baseline=include_baseline
+        )
     components = [
         ScenarioRunSizeComponent(
             label="Technique sweep",
@@ -448,6 +466,31 @@ def estimate_matrix_atomic_attacks(
         total_attack_count=sum(component.count for component in components),
         components=components,
         note="Counts planned outer execution units; retries and internal attack turns are excluded.",
+    )
+
+
+def _estimate_first_success_atomic_attacks(
+    *, seed_group_count: int, technique_count: int, include_baseline: bool
+) -> ScenarioRunSizeEstimate:
+    attempts = technique_count + int(include_baseline)
+    order = "the baseline, then each technique" if include_baseline else "each technique"
+    return ScenarioRunSizeEstimate(
+        total_attack_count=seed_group_count,
+        components=[
+            ScenarioRunSizeComponent(
+                label="Objectives (stop on success)",
+                count=seed_group_count,
+                factors=[ScenarioRunSizeFactor(label="selected seed-group estimate", count=seed_group_count)]
+                if seed_group_count
+                else [],
+                note=f"Each objective tries up to {attempts} attempts in order: {order}.",
+            )
+        ],
+        effective_parameters={"stop_on_success": True, "max_attempts_per_objective": attempts},
+        note=(
+            f"Counts one unit per objective. Each unit runs up to {attempts} attempts and stops at the "
+            "first success; attempts and retries are not counted separately."
+        ),
     )
 
 
