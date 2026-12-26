@@ -408,7 +408,7 @@ class Scenario(ABC):
         scorer from ``context``: the runner has already chosen and checked them. The techniques are all the selected
         ones, so leave out what can't run.
 
-        A scenario that overrides this no longer offers ``stop_on_success``, because its build may not follow it.
+        Overriding this removes ``stop_on_success`` from the common parameters, because your build may not follow it.
         ``build_matrix_atomic_attacks_async`` does, so when yours calls that, offer it again: return
         ``STOP_ON_SUCCESS_PARAMETER`` from ``additional_parameters``.
 

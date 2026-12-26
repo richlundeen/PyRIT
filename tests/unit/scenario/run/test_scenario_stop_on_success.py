@@ -1,7 +1,11 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-"""Tests for the common ``stop_on_success`` parameter. ``technique/test_sweep.py`` covers how a run with it goes."""
+"""
+Tests for the common ``stop_on_success`` parameter.
+
+``scenarios/technique/test_sweep.py`` covers how a run goes with it.
+"""
 
 from collections.abc import Iterator
 from typing import Any, ClassVar

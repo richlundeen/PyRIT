@@ -33,7 +33,7 @@ STOP_ON_SUCCESS_PARAMETER = Parameter(
 
 def get_common_parameters(*, default_trials: int = 1) -> list[Parameter]:
     """
-    Declare the parameters every scenario takes.
+    Declare the common parameters. ``Scenario.supported_parameters`` leaves out the ones a scenario doesn't take.
 
     Opaque ones are live objects that are passed on as they are. The others are converted to their type.
 

@@ -423,7 +423,8 @@ await output_scenario_async(custom_result)
 # in different datasets. A draw skips an objective that no candidate can judge. If no single candidate
 # can judge everything it kept from a dataset, the run is refused with each candidate's reason.
 # A technique that needs a particular kind of scorer, such as TAP, follows
-# `incompatible_technique_policy`.
+# `incompatible_technique_policy`. With `stop_on_success`, the dataset's scorer judges every technique, so
+# put a scorer that can judge them all first. For now, readiness doesn't check this.
 
 # %% [markdown]
 # (reporting-every-conversation)=

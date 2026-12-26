@@ -348,7 +348,9 @@ With `stop_on_success`, `build_matrix_atomic_attacks_async` builds one attack pe
 and then each selected technique until one succeeds. A scenario with the default build offers the parameter. One that
 overrides `_build_atomic_attacks_async` doesn't, because its build may not follow it. If yours calls
 `build_matrix_atomic_attacks_async`, return `STOP_ON_SUCCESS_PARAMETER` from `additional_parameters()` to offer it (see
-`Suffix`). Don't offer it when a run can only make one attempt per objective.
+`Suffix`). A subclass that overrides such a build inherits the parameter, so remove it there if the new build doesn't
+follow it. An `_estimate_one_trial` of your own must count with `self.settings.stop_on_success` too. When a run can only
+make one attempt per objective, don't offer it: with the default build, add it to `UNSUPPORTED_PARAMETERS`.
 
 ### The default build
 
