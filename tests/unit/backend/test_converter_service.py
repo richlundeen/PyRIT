@@ -2552,7 +2552,8 @@ class TestBuildInstanceFromObjectWithRealConverters:
     """
 
     @pytest.fixture(autouse=True, scope="class")
-    def reset_registry(self) -> Iterator[None]:
+    @classmethod
+    def reset_registry(cls) -> Iterator[None]:
         """Reset the registry once for the class: building it takes most of each test, and these tests only read it."""
         ConverterRegistry.reset_registry_singleton()
         yield
